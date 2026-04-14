@@ -1,0 +1,33 @@
+# Meshtastic Collector Configuration File
+# 
+# Режимы подключения:
+#   mode = usb    - подключение через USB (COM-порт)
+#   mode = tcp    - подключение через TCP/IP (сеть)
+#
+# Для USB режима:
+#   port = /dev/ttyACM0    - путь к USB устройству (Linux)
+#   port = COM3            - путь к COM порту (Windows)
+#
+# Для TCP режима:
+#   host = 192.168.88.27   - IP адрес Meshtastic устройства
+#   tcp_port = 4403        - TCP порт (обычно 4403)
+
+mode = tcp
+host = 192.168.88.27
+tcp_port = 4403
+
+# mode = usb
+# port = /dev/ttyACM0
+
+# Порт для API
+api_port = 8765
+
+# Порт для WebSocket
+websocket_port = 8766
+
+# Аутентификация API (true/false)
+enable_auth = false
+
+# Автоматическая очистка старых данных (дней)
+max_messages_age_days = 60
+cleanup_interval_hours = 48

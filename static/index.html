@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Meshtastic Monitor</title>
+<link rel="stylesheet" href="/static/style.css">
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+</head>
+<body>
+
+<header>
+    <div class="status-dot"></div>
+    <h1>⬡ MESHTASTIC MONITOR</h1>
+    <div class="stats" id="stats">
+        <div class="stat"><div class="stat-value" id="node-count">0</div><div class="stat-label">Узлов</div></div>
+        <div class="stat"><div class="stat-value" id="msg-count">0</div><div class="stat-label">Сообщений</div></div>
+        <div class="stat"><div class="stat-value" id="ws-status" style="font-size: 14px;">🔴</div><div class="stat-label">WebSocket</div></div>
+    </div>
+</header>
+
+<div class="layout">
+    <aside class="sidebar">
+        <div class="sidebar-header">
+            <div class="sidebar-title">📡 УЗЛЫ СЕТИ</div>
+            <div class="toggle-filter">
+                <span class="toggle-label">🔘 Скрыть offline узлы</span>
+                <label class="toggle-switch">
+                    <input type="checkbox" id="hide-offline-toggle" onchange="toggleHideOffline()">
+                    <span class="toggle-slider"></span>
+                </label>
+            </div>
+            <div class="filter-stats" id="filter-stats"></div>
+        </div>
+        <div class="node-list" id="node-list">
+            <!-- Каналы и узлы будут добавлены динамически -->
+        </div>
+    </aside>
+
+    <div class="main">
+        <div class="tabs">
+            <div class="tab active" onclick="showTab('chat', event)">💬 Чат</div>
+            <div class="tab" onclick="showTab('nodes', event)">📡 Узлы</div>
+            <div class="tab" onclick="showTab('traceroute', event)">🔍 Traceroute</div>
+            <div class="tab" onclick="showTab('channels', event)">📻 Каналы</div>
+            <div class="tab" onclick="showTab('stats', event)">📊 Статистика</div>
+            <div class="tab" onclick="showTab('bot', event)">🤖 БОТ</div>
+            <div class="tab" onclick="showTab('config', event)">⚙️ Моя нода</div>
+        </div>
+
+        <div class="panel active" id="panel-chat">
+            <div class="chat-header" style="display: flex; justify-content: space-between;">
+                <span id="chat-title">📢 Broadcast — все узлы</span>
+                <button id="clear-chat-btn" class="btn-danger" onclick="clearCurrentChat()" style="background: #f87171; color: white; padding: 4px 12px; font-size: 12px;">🗑️ Очистить чат</button>
+                <div id="reply-info" style="display: none;" class="reply-badge">
+                    ⤴️ Ответ <span id="reply-sender"></span>
+                    <span id="reply-cancel" class="reply-cancel" onclick="cancelReply()">✖</span>
+                </div>
+            </div>
+            <div class="messages" id="messages"></div>
+            <div class="chat-input">
+                <div id="reply-preview" class="reply-preview" style="display: none;">
+                    <div class="reply-preview-content">
+                        <span class="reply-preview-sender" id="preview-sender"></span>
+                        <span id="preview-text"></span>
+                    </div>
+                    <div class="reply-preview-close" onclick="cancelReply()">✖</div>
+                </div>
+                <div class="input-row">
+                    <input id="msg-input" placeholder="Введите сообщение..." onkeydown="if(event.key==='Enter') sendMsg()">
+                    <button class="send-btn" onclick="sendMsg()">Отправить</button>
+                </div>
+            </div>
+        </div>
+
+        <div class="panel" id="panel-nodes">
+            <div class="chat-header" style="display: flex; justify-content: space-between;">
+                <span>📡 УЗЛЫ СЕТИ</span>
+                <div style="display: flex; gap: 8px;">
+                    <button class="btn-danger" onclick="confirmClearChat()" style="background: #f87171; color: white; padding: 4px 12px; font-size: 12px;">🗑️ Очистить весь чат</button>
+                    <div id="batch-actions-top" style="display: none; align-items: center; gap: 12px;">
+                        <span id="selected-count-top" style="color: #60a5fa; font-size: 13px; font-weight: 500;">📌 Выбрано: 0</span>
+                        <button class="btn-secondary" onclick="clearNodeSelection()">Отмена</button>
+                        <button class="btn-danger" onclick="confirmDeleteSelected()">🗑️ Удалить выбранные</button>
+                    </div>
+                </div>
+            </div>
+            <div class="table-wrap" id="nodes-table-container">
+                <table>
+                    <thead>
+                        <tr>
+                            <th data-sort="id">ID</th>
+                            <th data-sort="name">Имя</th>
+                            <th data-sort="short">Короткое</th>
+                            <th data-sort="role">Роль</th>
+                            <th data-sort="model">Модель</th>
+                            <th data-sort="coords">Координаты</th>
+                            <th data-sort="battery">Батарея</th>
+                            <th data-sort="lastseen" class="sort-active sort-desc">Последний раз</th>
+                            <th data-sort="changed">Изменения</th>
+                        </tr>
+                    </thead>
+                    <tbody id="nodes-table"></tbody>
+                </table>
+            </div>
+        </div>
+
+        <div class="panel" id="panel-traceroute">
+            <div class="chat-header" style="display: flex; justify-content: space-between;">
+                <span>🔍 Traceroute</span>
+                <div style="display: flex; gap: 8px;">
+                    <select id="trace-dest" style="background: #1a2030; color: #e2e8f0; border: 1px solid #262d3a; padding: 6px 12px; border-radius: 6px; min-width: 250px;">
+                        <option value="">🔍 Выберите узел...</option>
+                    </select>
+                    <button class="btn-primary" onclick="sendTraceroute()">📡 Запустить</button>
+                    <button class="btn-danger" onclick="clearTraceroutes()">🗑️ Очистка</button>
+                </div>
+            </div>
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Время</th>
+                            <th>От</th>
+                            <th>Кому</th>
+                            <th>Маршрут</th>
+                            <th>Хопы ДО</th>
+                            <th>Хопы ОТ</th>
+                        </tr>
+                    </thead>
+                    <tbody id="traceroutes-table"></tbody>
+                </table>
+            </div>
+        </div>
+
+        <div class="panel" id="panel-channels">
+            <div class="chat-header" style="display: flex; justify-content: space-between;">
+                <span>📻 КАНАЛЫ УСТРОЙСТВА</span>
+                <button class="btn-primary" onclick="refreshChannels()">🔄 Обновить</button>
+            </div>
+            <div class="table-wrap" style="padding: 20px;">
+                <div id="channels-container">
+                    <div style="text-align:center;padding:40px;">🔄 Загрузка информации о каналах...</div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Вкладка статистики (только для своей ноды) -->
+        <div class="panel" id="panel-stats">
+            <div class="chat-header" style="display: flex; justify-content: space-between;">
+                <span>📊 СТАТИСТИКА МОЕЙ НОДЫ</span>
+                <button class="btn-primary" onclick="refreshStats()">🔄 Обновить</button>
+            </div>
+            <div style="padding: 20px; overflow-y: auto;">
+                <!-- Карточки с итогами -->
+                <div class="stats-cards" style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-bottom: 30px;">
+                    <div class="config-section" style="margin: 0;">
+                        <div class="config-section-title">📤 Отправлено пакетов</div>
+                        <div style="font-size: 32px; font-weight: bold; color: #4ade80; text-align: center; padding: 20px;" id="stats-tx-total">0</div>
+                    </div>
+                    <div class="config-section" style="margin: 0;">
+                        <div class="config-section-title">📥 Получено пакетов</div>
+                        <div style="font-size: 32px; font-weight: bold; color: #60a5fa; text-align: center; padding: 20px;" id="stats-rx-total">0</div>
+                    </div>
+                    <div class="config-section" style="margin: 0;">
+                        <div class="config-section-title">⚠️ Битых пакетов</div>
+                        <div style="font-size: 32px; font-weight: bold; color: #f87171; text-align: center; padding: 20px;" id="stats-bad-total">0</div>
+                    </div>
+                    <div class="config-section" style="margin: 0;">
+                        <div class="config-section-title">🔄 Ретрансляций</div>
+                        <div style="font-size: 32px; font-weight: bold; color: #a78bfa; text-align: center; padding: 20px;" id="stats-relay-total">0</div>
+                    </div>
+                </div>
+                
+                <!-- График -->
+                <div class="config-section">
+                    <div class="config-section-title">📈 Динамика пакетов</div>
+                    <canvas id="packets-chart" style="width: 100%; height: 400px;"></canvas>
+                </div>
+                
+                <!-- Таблица статистики -->
+                <div class="config-section">
+                    <div class="config-section-title">📊 Детальная статистика</div>
+                    <div class="table-wrap">
+                        <table style="width: 100%;">
+                            <thead>
+                                <tr>
+                                    <th>Время</th>
+                                    <th>Узел</th>
+                                    <th>TX пакетов</th>
+                                    <th>RX пакетов</th>
+                                    <th>Битых</th>
+                                    <th>Ретрансляций</th>
+                                    <th>Узлов онлайн</th>
+                                    <th>Всего узлов</th>
+                                </tr>
+                            </thead>
+                            <tbody id="stats-table"></tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div class="panel" id="panel-bot">
+            <div class="chat-header">🤖 Управление ботом</div>
+            <div style="padding: 20px;">
+                <div class="bot-section">
+                    <div class="bot-section-header">
+                        <span>🤖 БОТ</span>
+                        <div class="bot-toggle">
+                            <span id="bot-status-label" class="bot-status enabled">Включен</span>
+                            <label class="toggle-switch">
+                                <input type="checkbox" id="bot-enabled-toggle" onchange="toggleBot()">
+                                <span class="toggle-slider"></span>
+                            </label>
+                        </div>
+                    </div>
+                    <div style="padding: 16px;">
+                        <p style="color: #9ca3af; font-size: 12px; margin-bottom: 8px;">🤖 Бот отвечает на команды в общем чате:</p>
+                        <ul style="color: #6b7280; font-size: 11px; margin-left: 20px;">
+                            <li><code style="background: #13181f; padding: 2px 6px; border-radius: 4px;">ping</code> или <code style="background: #13181f; padding: 2px 6px; border-radius: 4px;">Ping</code> - ответ с traceroute маршрутом до отправителя</li>
+                        </ul>
+                        <p style="color: #fbbf24; font-size: 11px; margin-top: 12px;">⚠️ Бот отвечает только на сообщения, содержащие ровно одну команду без лишнего текста.</p>
+                    </div>
+                </div>
+
+                <div class="bot-section">
+                    <div class="bot-section-header">
+                        <span>📋 ПРАВИЛА</span>
+                    </div>
+                    <div id="bot-rules-list"></div>
+                </div>
+            </div>
+        </div>
+
+        <div class="panel" id="panel-config">
+            <div class="chat-header">⚙️ Конфигурация моей ноды</div>
+            <div class="table-wrap" style="padding: 20px;">
+                <div id="config-container">
+                    <div style="text-align:center;padding:40px;">Загрузка конфигурации...</div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

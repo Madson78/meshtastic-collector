@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+venv/
+env/
+
+# Database
+*.db
+*.sqlite
+
+# Config
+collector.conf
+.api_key
+bot_state.json
+
+# Logs
+*.log
+
+# IDE
+.vscode/
+.idea/
