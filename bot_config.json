@@ -1,0 +1,24 @@
+{
+  "enabled": true,
+  "rules": {
+    "ping": {
+      "enabled": true,
+      "response_template": "🏓 Pong! Я онлайн.\n\n📡 Traceroute к вам:\n{route_info}"
+    },
+    "Ping": {
+      "enabled": true,
+      "response_template": "🏓 Pong! Я онлайн.\n\n📡 Traceroute к вам:\n{route_info}"
+    },
+    "status": {
+      "enabled": true,
+      "response_template": "📊 Статус бота: активен\n🕐 Время работы: {uptime}\n📡 Версия: 3.18"
+    },
+    "help": {
+      "enabled": true,
+      "response_template": "🤖 Доступные команды:\n• ping/Ping - ответ с traceroute\n• status - статус бота\n• help - эта справка"
+    }
+  },
+  "enabled_in_broadcast": true,
+  "enabled_in_channels": true,
+  "enabled_in_private": true
+}
