@@ -68,6 +68,7 @@ if command -v node >/dev/null 2>&1; then
     node tests/test_unread_tabs.js
     node tests/test_node_context_menu.js
     node tests/test_chat_scroll.js
+    node tests/test_delete_all_dialog.js
     node tests/test_display_mirror_frontend.js
     node tests/smoke_frontend.js
 else

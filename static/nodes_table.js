@@ -55,9 +55,21 @@ function handleNodeRowClick(event, nodeId) {
 }
 
 // ==================== УДАЛЕНИЕ УЗЛОВ ====================
+// Задачи удаления всех нод: их завершение уже показано в окне результата
+// удаления, поэтому повторное окно со списком узлов не открываем.
+const suppressedDeviceRemovalTasks = new Set();
 
 function handleDeviceRemovalComplete(data) {
     console.log('Device removal completed:', data);
+
+    const taskId = data && data.task_id;
+    if (taskId && suppressedDeviceRemovalTasks.has(taskId)) {
+        suppressedDeviceRemovalTasks.delete(taskId);
+        if (typeof loadNodes === 'function') {
+            setTimeout(() => loadNodes(), 1000);
+        }
+        return;
+    }
     
     const successCount = Object.values(data.results || {}).filter(r => r.success === true).length;
     const failCount = Object.values(data.results || {}).filter(r => r.success === false).length;
@@ -95,7 +107,7 @@ function handleDeviceRemovalComplete(data) {
     }
 }
 
-async function deleteSelectedNodes(removeFromDevice = true, skipConfirm = false) {
+async function deleteSelectedNodes(removeFromDevice = true, skipConfirm = false, suppressCompletionDialog = false) {
     const count = selectedNodes.size;
     if (count === 0) return;
     
@@ -153,6 +165,9 @@ async function deleteSelectedNodes(removeFromDevice = true, skipConfirm = false)
         const result = await response.json();
         
         if (result.ok) {
+            if (suppressCompletionDialog && result.task_id) {
+                suppressedDeviceRemovalTasks.add(String(result.task_id));
+            }
             const detailsResult = result.details || {};
             
             let messageText = `Удалено ${result.deleted_count || nodesToDelete.length} узлов из БД`;
@@ -351,7 +366,7 @@ async function confirmDeleteAllNodes() {
         return;
     }
     
-    await deleteSelectedNodes(true, true);
+    await deleteSelectedNodes(true, true, true);
 }
 
 function addBatchActionButtons() {
