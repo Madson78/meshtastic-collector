@@ -107,7 +107,7 @@ function handleDeviceRemovalComplete(data) {
     }
 }
 
-async function deleteSelectedNodes(removeFromDevice = true, skipConfirm = false, suppressCompletionDialog = false) {
+async function deleteSelectedNodes(removeFromDevice = true, skipConfirm = false, suppressCompletionDialog = false, clearStats = false) {
     const count = selectedNodes.size;
     if (count === 0) return;
     
@@ -158,7 +158,8 @@ async function deleteSelectedNodes(removeFromDevice = true, skipConfirm = false,
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ 
                 node_ids: nodesToDelete,
-                remove_from_device: removeFromDevice
+                remove_from_device: removeFromDevice,
+                clear_stats: clearStats
             })
         });
         
@@ -188,6 +189,9 @@ async function deleteSelectedNodes(removeFromDevice = true, skipConfirm = false,
             } else if (removeFromDevice && !result.device_removal_started) {
                 messageText += `\n\n⚠️ Удаление с устройства не было запущено (возможно, устройство не подключено).`;
             }
+            if (result.stats_cleared) {
+                messageText += `\n\n🧹 Статистика очищена.`;
+            }
             
             await showConfirmDialog({
                 type: 'success',
@@ -206,6 +210,10 @@ async function deleteSelectedNodes(removeFromDevice = true, skipConfirm = false,
             if (typeof loadTraceroutes === 'function') loadTraceroutes();
             if (typeof updateNodeCount === 'function') updateNodeCount();
             if (typeof loadUnreadCounts === 'function') loadUnreadCounts();
+            if (clearStats) {
+                if (typeof loadStats === 'function') loadStats();
+                if (typeof loadNetworkStats === 'function') loadNetworkStats();
+            }
             
             const currentDestId = typeof getCurrentDestination === 'function' ? getCurrentDestination() : null;
             if (selectedNodes.has(currentDestId) || nodesToDelete.includes(currentDestId)) {
@@ -366,7 +374,7 @@ async function confirmDeleteAllNodes() {
         return;
     }
     
-    await deleteSelectedNodes(true, true, true);
+    await deleteSelectedNodes(true, true, true, true);
 }
 
 function addBatchActionButtons() {

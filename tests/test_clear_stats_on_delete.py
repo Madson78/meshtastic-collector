@@ -1,0 +1,103 @@
+"""Тест: удаление всех нод с clear_stats очищает накопленную статистику."""
+import os
+import sqlite3
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import api
+
+MY_ID = '!5139b29b'
+OTHER_ID = '!aaaaaaaa'
+
+
+def make_db(path):
+    conn = sqlite3.connect(path, check_same_thread=False)
+    conn.executescript("""
+        CREATE TABLE nodes (node_id TEXT PRIMARY KEY, long_name TEXT, short_name TEXT,
+            hw_model TEXT, role TEXT, last_seen TEXT, firmware_version TEXT, public_key TEXT,
+            latitude REAL, longitude REAL, altitude INTEGER, battery_level INTEGER,
+            voltage REAL, channel_utilization REAL, air_util_tx REAL, temperature REAL,
+            humidity REAL, pressure REAL, snr REAL, hops_away INTEGER, has_hops_away INTEGER,
+            uptime_seconds INTEGER, first_seen TEXT, favorite INTEGER DEFAULT 0,
+            ignored INTEGER DEFAULT 0);
+        CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, from_id TEXT,
+            to_id TEXT, text TEXT, outgoing INTEGER DEFAULT 0, hops_away INTEGER DEFAULT 0,
+            channel INTEGER DEFAULT 0, packet_id INTEGER DEFAULT 0,
+            delivery_status TEXT DEFAULT 'SENT', error_reason TEXT, reply_id INTEGER);
+        CREATE TABLE packets (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, from_id TEXT,
+            to_id TEXT, portnum TEXT, hops_away INTEGER, snr REAL, rssi INTEGER, raw TEXT);
+        CREATE TABLE positions (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, node_id TEXT,
+            latitude REAL, longitude REAL, altitude REAL, source TEXT);
+        CREATE TABLE telemetry (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, node_id TEXT,
+            battery_level INTEGER, voltage REAL);
+        CREATE TABLE traceroutes (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, from_id TEXT,
+            to_id TEXT, route TEXT, hops INTEGER, success INTEGER);
+        CREATE TABLE certificates (node_id TEXT PRIMARY KEY, valid INTEGER, status TEXT,
+            public_key TEXT, first_seen TEXT, last_seen TEXT, key_changed INTEGER DEFAULT 0);
+        CREATE TABLE network_stats (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, node_id TEXT,
+            num_online_nodes INTEGER, num_total_nodes INTEGER, num_packets_tx INTEGER,
+            num_packets_rx INTEGER, num_packets_rx_bad INTEGER, num_tx_relay INTEGER);
+        CREATE TABLE last_read (node_id TEXT PRIMARY KEY, last_read_time TEXT);
+        CREATE TABLE node_name_changes (id INTEGER PRIMARY KEY AUTOINCREMENT, node_id TEXT,
+            old_name TEXT, new_name TEXT, change_time TEXT);
+        CREATE TABLE message_acks (id INTEGER PRIMARY KEY AUTOINCREMENT, node_id TEXT, ts TEXT);
+    """)
+    conn.execute("INSERT INTO nodes (node_id, long_name, short_name) VALUES (?, 'Me', 'ME')", (MY_ID,))
+    conn.execute("INSERT INTO nodes (node_id, long_name, short_name) VALUES (?, 'Other', 'OTH')", (OTHER_ID,))
+    conn.execute("INSERT INTO packets (ts, from_id, to_id, portnum) VALUES ('2026-12-14T12:00:00', ?, '^all', 'POSITION_APP')", (MY_ID,))
+    conn.execute("INSERT INTO packets (ts, from_id, to_id, portnum) VALUES ('2026-12-14T12:00:01', ?, '^all', 'TELEMETRY_APP')", (OTHER_ID,))
+    conn.execute("INSERT INTO telemetry (ts, node_id, battery_level) VALUES ('2026-12-14T12:00:00', ?, 90)", (MY_ID,))
+    conn.execute("INSERT INTO telemetry (ts, node_id, battery_level) VALUES ('2026-12-14T12:00:01', ?, 80)", (OTHER_ID,))
+    conn.execute("INSERT INTO network_stats (ts, node_id, num_packets_rx) VALUES ('2026-12-14T12:00:00', ?, 10)", (MY_ID,))
+    conn.execute("INSERT INTO positions (ts, node_id, latitude, longitude) VALUES ('2026-12-14T12:00:00', ?, 1, 2)", (MY_ID,))
+    conn.commit()
+    return conn
+
+
+class ClearStatsOnDeleteTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.conn = make_db(os.path.join(self.tmp.name, 'test.db'))
+        self.old = (api.db, api.db_lock, api.get_db_func, api.bot_module, api.ack_nak_module, api.ws_module)
+        api.db = self.conn
+        api.db_lock = threading.Lock()
+        api.get_db_func = None
+        api.bot_module = None
+        api.ack_nak_module = None
+        api.ws_module = None
+
+    def tearDown(self):
+        api.db, api.db_lock, api.get_db_func, api.bot_module, api.ack_nak_module, api.ws_module = self.old
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def test_delete_without_clear_stats_keeps_local_stats(self):
+        result = api._delete_nodes_from_db([OTHER_ID], clear_stats=False)
+        self.assertTrue(result['success'])
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM packets").fetchone()[0], 1)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM telemetry").fetchone()[0], 1)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM network_stats").fetchone()[0], 1)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0], 1)
+
+    def test_delete_with_clear_stats_wipes_statistics(self):
+        result = api._delete_nodes_from_db([OTHER_ID], clear_stats=True)
+        self.assertTrue(result['success'])
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM packets").fetchone()[0], 0)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM telemetry").fetchone()[0], 0)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM network_stats").fetchone()[0], 0)
+        self.assertGreaterEqual(result['stats']['packets'], 2)
+        self.assertGreaterEqual(result['stats']['telemetry'], 2)
+        self.assertGreaterEqual(result['stats']['network_stats'], 1)
+        # Локальная нода и её позиция остаются.
+        self.assertEqual(self.conn.execute("SELECT node_id FROM nodes").fetchall(), [(MY_ID,)])
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM positions").fetchone()[0], 1)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

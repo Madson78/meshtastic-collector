@@ -44,6 +44,8 @@ echo "== Тесты LoRaConfig =="
 "$PY" tests/test_lora_config.py
 echo "== Тесты настроек устройства =="
 "$PY" tests/test_device_config.py
+echo "== Тесты очистки статистики при удалении всех нод =="
+"$PY" tests/test_clear_stats_on_delete.py
 
 echo "== Тесты last_seen узлов =="
 "$PY" tests/test_node_last_seen.py

@@ -7,6 +7,7 @@ API модуль для Meshtastic коллектора
 """
 
 import json
+import sqlite3
 import time
 import threading
 import sys
@@ -313,8 +314,12 @@ def _cleanup_old_removal_tasks(max_age_seconds: int = 3600):
             print(f"[API] 🧹 Очищено {len(to_remove)} старых задач")
 
 
-def _delete_nodes_from_db(node_ids: List[str]) -> Dict[str, Any]:
-    """Удаляет узлы из локальной БД"""
+def _delete_nodes_from_db(node_ids: List[str], clear_stats: bool = False) -> Dict[str, Any]:
+    """Удаляет узлы из локальной БД.
+
+    ``clear_stats=True`` дополнительно очищает накопленную статистику
+    (пакеты, телеметрию и сетевую статистику), в том числе по локальной ноде.
+    """
     conn = get_db_connection()
     if not conn:
         return {'success': False, 'error': 'database not available', 'deleted_count': 0}
@@ -365,6 +370,20 @@ def _delete_nodes_from_db(node_ids: List[str]) -> Dict[str, Any]:
         
         cursor.execute(f"DELETE FROM nodes WHERE node_id IN ({placeholders})", node_ids)
         nodes_deleted = cursor.rowcount
+
+        cleared_stats = {}
+        if clear_stats:
+            # Очищаем всю накопленную статистику, включая данные локальной ноды
+            # (при удалении всех нод локальная нода остаётся в таблице nodes).
+            for table_name in ('packets', 'telemetry', 'network_stats'):
+                try:
+                    cursor.execute(f"DELETE FROM {table_name}")
+                    cleared_stats[table_name] = cursor.rowcount
+                except sqlite3.OperationalError:
+                    cleared_stats[table_name] = 0
+            packets_deleted += cleared_stats.get('packets', 0)
+            telemetry_deleted += cleared_stats.get('telemetry', 0)
+            stats_deleted += cleared_stats.get('network_stats', 0)
         
         conn.commit()
         
@@ -374,6 +393,12 @@ def _delete_nodes_from_db(node_ids: List[str]) -> Dict[str, Any]:
                     ws_module.notify_node_deleted(node_id)
                 except:
                     pass
+
+        if clear_stats and ws_module:
+            try:
+                ws_module.notify_stats_update({'cleared': True})
+            except Exception:
+                pass
         
         print(f"[{now()}] 🗑️ Удалены узлы из БД: {len(node_ids)} узлов")
         
@@ -2187,8 +2212,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         body = read_json_body(self)
         node_ids = body.get('node_ids', [])
         remove_from_device = body.get('remove_from_device', True)
+        clear_stats = bool(body.get('clear_stats', False))
         
-        print(f"[API] node_ids count={len(node_ids)}, remove_from_device={remove_from_device}")
+        print(f"[API] node_ids count={len(node_ids)}, remove_from_device={remove_from_device}, clear_stats={clear_stats}")
         
         if not node_ids:
             return self._json({'ok': False, 'error': 'no node_ids'}, 400)
@@ -2211,7 +2237,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             print(f"[API] ♻️ Выбраны все удалённые узлы устройства ({remote_count}) — используем --reset-nodedb")
 
         # 1. Удаляем из локальной БД (всегда синхронно)
-        db_result = _delete_nodes_from_db(effective_node_ids)
+        db_result = _delete_nodes_from_db(effective_node_ids, clear_stats=clear_stats)
         
         if not db_result['success']:
             return self._json({'ok': False, 'error': db_result.get('error', 'DB deletion failed')}, 500)
@@ -2277,6 +2303,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             'reset_node_db': reset_node_db,
             'reboot_expected': reset_node_db,
             'local_node_kept': local_node_kept,
+            'stats_cleared': clear_stats,
             'message': f'Удалено {db_result["deleted_count"]} узлов из БД.'
         }
         

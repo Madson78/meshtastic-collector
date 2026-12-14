@@ -64,22 +64,28 @@ function makeSandbox() {
 {
     const { sandbox, dialogs } = makeSandbox();
     sandbox.selectedNodes = new Set(['!aaa', '!bbb']);
-    sandbox.fetch = () => Promise.resolve({
-        json: () => Promise.resolve({
-            ok: true, deleted_count: 2, reset_node_db: true, device_removal_started: true,
-            async: true, task_id: 'task-reset', local_node_kept: true,
-            details: { nodes: 2, messages: 0, packets: 0, positions: 0, telemetry: 0, traceroutes: 0 },
-        }),
-    });
+    let capturedBody = null;
+    sandbox.fetch = (url, opts) => {
+        capturedBody = JSON.parse(opts.body);
+        return Promise.resolve({
+            json: () => Promise.resolve({
+                ok: true, deleted_count: 2, reset_node_db: true, device_removal_started: true,
+                async: true, task_id: 'task-reset', local_node_kept: true, stats_cleared: true,
+                details: { nodes: 2, messages: 0, packets: 5, positions: 0, telemetry: 5, traceroutes: 0 },
+            }),
+        });
+    };
     sandbox.loadMessages = () => Promise.resolve();
     sandbox.updateMessageCount = () => {};
     sandbox.loadTraceroutes = () => {};
     sandbox.updateNodeCount = () => {};
     sandbox.loadUnreadCounts = () => {};
 
-    sandbox.deleteSelectedNodes(true, true, true).then(() => {
+    sandbox.deleteSelectedNodes(true, true, true, true).then(() => {
+        assert.strictEqual(capturedBody.clear_stats, true, 'запрос удаления всех нод должен очищать статистику');
         assert.strictEqual(dialogs.length, 1, 'окно о завершении удаления из БД остаётся');
         assert.ok(dialogs[0].message.includes('Удалено 2 узлов'));
+        assert.ok(dialogs[0].message.includes('Статистика очищена'));
         const suppressed = vm.runInContext("suppressedDeviceRemovalTasks.has('task-reset')", sandbox);
         assert.ok(suppressed, 'task_id удаления всех нод должен быть помечен');
         sandbox.handleDeviceRemovalComplete({
