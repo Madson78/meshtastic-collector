@@ -160,7 +160,10 @@ async function loadMessages() {
             return;
         }
         
-        const showSender = isChannel || !currentDest;
+        // В общем чате (Broadcast) и каналах показываем имя отправителя;
+        // скрываем его только в личном чате 1-на-1.
+        const isPrivateChat = !!(currentDest && currentDest !== 'broadcast' && !isChannel);
+        const showSender = !isPrivateChat;
         
         messageById = {};
         box.innerHTML = msgs.map(m => {

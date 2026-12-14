@@ -18,6 +18,7 @@ function makeBox() {
         get innerHTML() { return html; },
         set innerHTML(v) {
             html = v;
+            this.lastHtml = v;
             // Браузер при перерисовке содержимого сбрасывает прокрутку.
             this.scrollTop = 0;
         },
@@ -112,6 +113,22 @@ async function run() {
         box.scrollHeight = 1000;
         sandbox.appendMessageToChat({ ...msg, packet_id: 3 });
         assert.strictEqual(box.scrollTop, box.scrollHeight, 'внизу чат должен прокрутиться к новому сообщению');
+    }
+
+    // 5. В общем чате (даже когда currentDest === 'broadcast') имя отправителя видно.
+    {
+        const box = makeBox();
+        const sandbox = createSandbox(box, [msg]);
+        sandbox.currentDest = 'broadcast';
+        await sandbox.loadMessages();
+        assert.ok(box.lastHtml.includes('msg-sender'), 'в Broadcast должна быть строка отправителя');
+        assert.ok(box.lastHtml.includes('!aaaaaaaa'), 'в Broadcast должно быть имя отправителя');
+
+        const boxPrivate = makeBox();
+        const sandboxPrivate = createSandbox(boxPrivate, [msg]);
+        sandboxPrivate.currentDest = '!bbbbbbbb';
+        await sandboxPrivate.loadMessages();
+        assert.ok(!boxPrivate.lastHtml.includes('msg-sender'), 'в личном чате имя отправителя можно не дублировать');
     }
 
     console.log('CHAT SCROLL OK');
