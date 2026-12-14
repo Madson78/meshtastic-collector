@@ -84,6 +84,21 @@ class TCPInterface(StreamInterface):
         logger.debug(f"Connecting to {self.hostname}")  # type: ignore[str-bytes-safe]
         server_address = (self.hostname, self.portNumber)
         self.socket = socket.create_connection(server_address)
+        # Mesh3: после перезагрузки ноды TCP-соединение может остаться
+        # полуоткрытым (без FIN/RST). Keepalive помогает быстро обнаружить
+        # мёртвый сокет и запустить штатный реконнект.
+        try:
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            if hasattr(socket, 'TCP_KEEPIDLE'):
+                self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 5)
+            if hasattr(socket, 'TCP_KEEPINTVL'):
+                self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 2)
+            if hasattr(socket, 'TCP_KEEPCNT'):
+                self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 2)
+            if hasattr(socket, 'TCP_USER_TIMEOUT'):
+                self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, 10000)
+        except OSError:
+            pass
 
     def _wait_for_reader_exit(self, timeout: float) -> None:
         """Wait briefly for the reader thread to drain and exit after a half-close.
@@ -191,4 +206,14 @@ class TCPInterface(StreamInterface):
             start_config = True
 
         if start_config and not self._wantExit and self.socket is not None:
+            # Mesh3: внутренний реконнект после ребута ноды должен пройти
+            # полный цикл подключения (connection.established), чтобы
+            # коллектор заново получил с устройства настройки, каналы и NodeDB.
+            try:
+                timer = getattr(self, "heartbeatTimer", None)
+                if timer is not None:
+                    timer.cancel()
+            except Exception:
+                pass
+            self.isConnected.clear()
             self._startConfig()

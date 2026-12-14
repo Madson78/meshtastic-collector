@@ -30,6 +30,30 @@ CONFIG = {
     'usb_port': None
 }
 
+# Узлы, для которых автоматический запрос NodeInfo уже отправлялся
+# (однократно на появление узла, чтобы не засорять эфир).
+_name_auto_requested = set()
+_name_auto_requested_lock = threading.Lock()
+
+
+def node_name_was_auto_requested(node_id) -> bool:
+    with _name_auto_requested_lock:
+        return node_id in _name_auto_requested
+
+
+def mark_node_name_auto_requested(node_id) -> None:
+    with _name_auto_requested_lock:
+        _name_auto_requested.add(node_id)
+
+
+def forget_node_name_auto_requests(node_ids=None) -> None:
+    """Сбросить отметку запроса (при удалении узлов/сбросе NodeDB)."""
+    with _name_auto_requested_lock:
+        if node_ids is None:
+            _name_auto_requested.clear()
+        else:
+            _name_auto_requested.difference_update(set(node_ids))
+
 
 def init_node_utils(deps):
     global iface_ref, interface_lock, get_db_connection, update_node_from_user_data, CONFIG

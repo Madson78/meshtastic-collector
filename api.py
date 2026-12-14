@@ -371,6 +371,14 @@ def _delete_nodes_from_db(node_ids: List[str], clear_stats: bool = False) -> Dic
         cursor.execute(f"DELETE FROM nodes WHERE node_id IN ({placeholders})", node_ids)
         nodes_deleted = cursor.rowcount
 
+        # После удаления/сброса узлов при их повторном появлении разрешаем
+        # один автоматический запрос NodeInfo заново.
+        if node_utils and hasattr(node_utils, 'forget_node_name_auto_requests'):
+            try:
+                node_utils.forget_node_name_auto_requests(node_ids)
+            except Exception:
+                pass
+
         cleared_stats = {}
         if clear_stats:
             # Очищаем всю накопленную статистику, включая данные локальной ноды

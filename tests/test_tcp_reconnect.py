@@ -1,5 +1,7 @@
 """Тесты устойчивости TCP-интерфейса при обрыве/реконнекте."""
 import sys
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -8,6 +10,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'vendor'))
 
 from meshtastic.tcp_interface import TCPInterface
+import meshtastic.tcp_interface as tcp_interface_module
 
 
 class FakeSocket:
@@ -19,6 +22,9 @@ class FakeSocket:
         if self.error:
             raise self.error
         return self.data
+
+    def close(self):
+        pass
 
 
 class TcpReconnectTests(unittest.TestCase):
@@ -60,6 +66,41 @@ class TcpReconnectTests(unittest.TestCase):
         self.assertIsNone(iface._readBytes(1))
         self.assertTrue(iface._wantExit)
         self.assertEqual(iface.reconnects, 0)
+
+    def test_reconnect_resets_connected_state_and_restarts_config(self):
+        """После реконнекта должен снова сработать connection.established."""
+        iface = object.__new__(TCPInterface)
+        iface.reconnectLock = threading.Lock()
+        iface._wantExit = False
+        iface.socket = FakeSocket()
+        iface.isConnected = threading.Event()
+        iface.isConnected.set()
+        cancelled = []
+        iface.heartbeatTimer = type('Timer', (), {'cancel': lambda self: cancelled.append(1)})()
+        iface._socket_shutdown = lambda: None
+        started = []
+
+        def fake_connect():
+            iface.socket = FakeSocket(data=b'x')
+
+        iface.myConnect = fake_connect
+
+        def fake_start_config():
+            started.append(iface.isConnected.is_set())
+
+        iface._startConfig = fake_start_config
+        old_sleep = tcp_interface_module.time.sleep
+        tcp_interface_module.time.sleep = lambda s: None
+        try:
+            iface._reconnect()
+        finally:
+            tcp_interface_module.time.sleep = old_sleep
+
+        self.assertEqual(started, [False],
+                         'isConnected должен быть сброшен до _startConfig, '
+                         'чтобы _connected() снова опубликовал connection.established')
+        self.assertTrue(cancelled, 'старый heartbeatTimer должен быть отменён')
+        self.assertIsNotNone(iface.socket)
 
 
 if __name__ == '__main__':

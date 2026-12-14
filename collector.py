@@ -1317,19 +1317,37 @@ def upsert_node(node_id, user_data, last_heard=None):
         current_seen = existing[8] if existing and len(existing) > 8 else None
         update_seen = seen_from_heard(current_seen, heard_iso)
         
-        raw_long_name = user_data.get('longName', node_id)
-        raw_short_name = user_data.get('shortName', node_id[-4:] if len(node_id) > 4 else node_id)
+        existing_long = existing[1] if existing and len(existing) > 1 else None
+        existing_short = existing[2] if existing and len(existing) > 2 else None
+        existing_role = existing[3] if existing and len(existing) > 3 else None
+        existing_hw = existing[4] if existing and len(existing) > 4 else None
+        default_short = node_id[-4:] if len(node_id) > 4 else node_id
         
-        long_name = validate_node_name(raw_long_name, max_length=63, is_short=False) or node_id
-        short_name = validate_node_name(raw_short_name, max_length=4, is_short=True) or (node_id[-4:] if len(node_id) > 4 else node_id)
+        # Берём имя только из валидного пакета (NodeInfo/user_data).
+        # Если поле отсутствует, сохраняем уже известное значение, чтобы
+        # частичный/служебный пакет не затёр реальное имя.
+        raw_long_name = user_data.get('longName') or user_data.get('long_name')
+        raw_short_name = user_data.get('shortName') or user_data.get('short_name')
         
-        hw_model = user_data.get('hwModel', '')
-        role = user_data.get('role', 'CLIENT')
+        if raw_long_name:
+            long_name = validate_node_name(raw_long_name, max_length=63, is_short=False) or node_id
+        else:
+            long_name = existing_long or node_id
+        if raw_short_name:
+            short_name = validate_node_name(raw_short_name, max_length=4, is_short=True) or default_short
+        else:
+            short_name = existing_short or default_short
+        
+        incoming_hw = user_data.get('hwModel') or user_data.get('hw_model')
+        if incoming_hw and str(incoming_hw).strip().upper() not in ('', 'UNSET', 'UNKNOWN'):
+            hw_model = incoming_hw
+        else:
+            hw_model = existing_hw or ''
+        incoming_role = user_data.get('role')
+        role = incoming_role or existing_role or 'CLIENT'
         firmware_version = user_data.get('firmwareVersion') or None
         if firmware_version in ('', '0.0.0'):
             firmware_version = None
-        
-        default_short = node_id[-4:] if len(node_id) > 4 else node_id
         
         if long_name == node_id:
             interface_long, interface_short = get_node_name_from_interface(node_id)
@@ -2387,6 +2405,86 @@ def onClientNotification(notification, interface=None):
         print(f"[NOTIFY] parse error: {e}")
 
 
+def _node_needs_name_sync(node_id, long_name, hw_model, temp_name, my_id):
+    """True, если у узла ещё нет нормального имени/модели (нужен NodeInfo)."""
+    if not node_id or node_id == my_id:
+        return False
+    if temp_name:
+        return True
+    if not long_name or long_name == node_id:
+        return True
+    model = str(hw_model or '').strip().upper()
+    return model in ('', 'UNSET', 'NONE', '0')
+
+
+def onNodeUpdated(node=None, interface=None, topic=pub.AUTO_TOPIC, **kwargs):
+    """Синхронизирует имя/модель узла, когда библиотека обновила NodeDB."""
+    try:
+        if not isinstance(node, dict):
+            return
+        user = node.get('user') or {}
+        if not user:
+            return
+        nid = user.get('id') or node.get('id')
+        if not nid and node.get('num') is not None:
+            nid = node_utils.node_num_to_id(node.get('num'))
+        if nid:
+            upsert_node(nid, user, last_heard=node.get('lastHeard'))
+    except Exception as e:
+        print(f"[NodeSync] onNodeUpdated error: {e}")
+
+
+def node_name_sync_worker():
+    """Один раз запрашивает NodeInfo у каждого появившегося узла без имени.
+
+    Повторные автоматические запросы не делаются, чтобы не засорять эфир;
+    при необходимости пользователь может обновить узел вручную.
+    """
+    while graceful.running and not graceful.shutdown_event.is_set():
+        try:
+            if not node_utils.is_interface_online():
+                graceful.shutdown_event.wait(10)
+                continue
+            with interface_lock:
+                iface = iface_ref[0] if iface_ref else None
+            if not iface or getattr(iface, 'myInfo', None) is None:
+                graceful.shutdown_event.wait(10)
+                continue
+            my_id = get_my_id() or ''
+            with get_db() as cur:
+                rows = cur.execute(
+                    "SELECT node_id, long_name, hw_model, temp_name, last_seen FROM nodes"
+                ).fetchall()
+            candidates = []
+            for node_id, long_name, hw_model, temp_name, last_seen in rows:
+                if not _node_needs_name_sync(node_id, long_name, hw_model, temp_name, my_id):
+                    continue
+                if node_utils.node_name_was_auto_requested(node_id):
+                    continue
+                candidates.append((last_seen or '', node_id))
+            candidates.sort(reverse=True)
+            for _, node_id in candidates:
+                if not graceful.running or graceful.shutdown_event.is_set():
+                    break
+                if not node_utils.is_interface_online():
+                    break
+                if node_utils.node_name_was_auto_requested(node_id):
+                    continue
+                node_utils.mark_node_name_auto_requested(node_id)
+                print(f"[NodeSync] 🔄 Запрос NodeInfo для узла без имени: {node_id}")
+                result = node_utils.request_node_info(node_id, timeout_sec=12)
+                if result.get('success'):
+                    data = result.get('data') or {}
+                    print(f"[NodeSync] ✅ Имя получено: {node_id} → {data.get('longName', '?')}")
+                else:
+                    print(f"[NodeSync] ⚠️ {node_id}: {result.get('message', 'нет ответа')}")
+                if graceful.shutdown_event.wait(2):
+                    break
+        except Exception as e:
+            print(f"[NodeSync] error: {e}")
+        graceful.shutdown_event.wait(15)
+
+
 def main():
     global running
 
@@ -2398,8 +2496,15 @@ def main():
     
     pub.subscribe(onReceive,    "meshtastic.receive")
     pub.subscribe(onClientNotification, "meshtastic.clientNotification")
+    pub.subscribe(onNodeUpdated, "meshtastic.node.updated")
     pub.subscribe(onConnection, "meshtastic.connection.established")
     pub.subscribe(onDisconnect, "meshtastic.connection.lost")
+
+    name_sync_thread = threading.Thread(
+        target=node_name_sync_worker, daemon=True, name="NodeNameSync"
+    )
+    name_sync_thread.start()
+    graceful.register_thread(name_sync_thread)
     
     trace_module.init_traceroute(
         db_instance=db,
