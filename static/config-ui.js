@@ -10,7 +10,10 @@ async function loadMyConfig() {
         const container = document.getElementById('config-container');
         
         if (config.error) {
-            container.innerHTML = `<div style="text-align:center;padding:40px;color:#f87171;">❌ Ошибка: ${escapeHtml(config.error)}</div>`;
+            const errText = config.error === 'radio not ready'
+                ? 'Нода не подключена или переподключается'
+                : config.error;
+            container.innerHTML = `<div style="text-align:center;padding:40px;color:#f87171;">❌ Ошибка: ${escapeHtml(errText)}</div>`;
             return;
         }
         

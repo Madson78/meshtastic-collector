@@ -55,6 +55,8 @@ echo "== Тесты очереди отправки =="
 
 echo "== Тесты переподключения после сброса NodeDB =="
 "$PY" tests/test_node_reconnect.py
+echo "== Тесты TCP реконнекта =="
+"$PY" tests/test_tcp_reconnect.py
 
 echo "== Тесты локальных логов =="
 "$PY" tests/test_project_log.py

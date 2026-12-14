@@ -2498,6 +2498,19 @@ def main():
                 continue
             
             while graceful.running and interface_ready.is_set():
+                # Защита от «зависшего» интерфейса: после обрыва TCP heartbeat
+                # может пересоздать сокет, но оставить myInfo=None без reader'а.
+                # В этом случае переподключаемся штатным циклом коллектора.
+                my_info = getattr(interface, 'myInfo', None)
+                is_connected = getattr(interface, 'isConnected', None)
+                lost = my_info is None or (
+                    is_connected is not None and hasattr(is_connected, 'is_set')
+                    and not is_connected.is_set()
+                )
+                if lost:
+                    print("⚠️ Интерфейс потерял соединение (myInfo отсутствует) — переподключаемся...")
+                    interface_ready.clear()
+                    break
                 time.sleep(1)
             
             if graceful.running:

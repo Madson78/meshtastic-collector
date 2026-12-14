@@ -141,18 +141,30 @@ class TCPInterface(StreamInterface):
 
     def _readBytes(self, length) -> Optional[bytes]:
         """Read an array of bytes from our stream"""
-        if self.socket is not None:
-            data = self.socket.recv(length)
+        sock = self.socket
+        if sock is not None:
+            try:
+                data = sock.recv(length)
+            except OSError as e:
+                logger.debug(f"Socket read error, re-connecting: {e}")
+                if not self._wantExit:
+                    self._reconnect()
+                return None
             # empty byte indicates a disconnected socket,
             # we need to handle it to avoid an infinite loop reading from null socket
             if data == b"":
                 logger.debug("Closed socket, re-connecting")
                 if not self._wantExit:
                     self._reconnect()
+                return None
             return data
 
-        # no socket, break reader thread
-        self._wantExit = True
+        if self._wantExit:
+            return None
+        # Mesh3: во время _reconnect() self.socket временно None (sleep 1с).
+        # Не завершаем поток чтения навсегда — иначе после реконнекта
+        # интерфейс остаётся без reader'а, myInfo=None, и нода «не готова».
+        time.sleep(0.1)
         return None
 
     def _reconnect(self) -> None:

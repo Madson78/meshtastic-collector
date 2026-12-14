@@ -272,6 +272,24 @@ class Handler(BaseHTTPRequestHandler):
             debug_print(f"Proxy error for {path}: {e}")
             raise
     
+    def _proxy_get_passthrough(self, path, timeout=10, offline_error=None):
+        """Прокси GET с передачей HTTP-ошибок коллектора как есть."""
+        try:
+            raw = self._proxy_request(path, timeout=timeout)
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(raw)
+        except HTTPError as e:
+            raw = e.read()
+            self.send_response(e.code)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(raw)
+        except Exception:
+            payload = offline_error if offline_error is not None else {'error': 'collector offline'}
+            self._json(payload, 503)
+
     def _proxy_json(self, path, method='GET', timeout=10):
         try:
             length = int(self.headers.get('Content-Length', 0))
@@ -598,37 +616,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         
         if self.path == '/api/lora_config':
-            try:
-                data = self._proxy_request('/lora_config')
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(data)
-            except Exception as e:
-                self._json({'error': 'collector offline'}, 503)
-            return
+            return self._proxy_get_passthrough('/lora_config', timeout=10)
 
         if self.path == '/api/device_config':
-            try:
-                data = self._proxy_request('/device_config')
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(data)
-            except Exception as e:
-                self._json({'error': 'collector offline'}, 503)
-            return
+            return self._proxy_get_passthrough('/device_config', timeout=10)
         
         if self.path == '/api/myconfig':
-            try:
-                data = self._proxy_request('/myconfig')
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(data)
-            except Exception as e:
-                self._json({'error': 'collector offline'}, 503)
-            return
+            return self._proxy_get_passthrough('/myconfig', timeout=10)
         
         if self.path.startswith('/api/network_stats'):
             try:
