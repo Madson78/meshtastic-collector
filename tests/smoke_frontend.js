@@ -164,6 +164,10 @@ assert.ok(html.includes('loadMapTiles()'), 'map load button has no handler');
 assert.ok(appMapSource.includes('/api/map/tile/'), 'map misses tile loading');
 assert.strictEqual(typeof sandbox.loadMapTiles, 'function', 'loadMapTiles missing');
 assert.strictEqual(typeof sandbox.computeNodeMapSquare, 'function', 'computeNodeMapSquare missing');
+const allScriptsText = scripts.map(name => fs.readFileSync(path.join(root, name), 'utf8')).join('\n');
+const removalHandlers = allScriptsText.match(/function handleDeviceRemovalComplete\s*\(/g) || [];
+assert.strictEqual(removalHandlers.length, 1,
+  'handleDeviceRemovalComplete должен быть определён ровно один раз');
 assert.strictEqual(sandbox.pkiStatusLabel('verified'), '✅ ключ подтверждён');
 assert.strictEqual(sandbox.pkiStatusLabel('changed'), '⚠️ ключ изменился');
 assert.strictEqual(sandbox.pkiStatusLabel('old_firmware'), '⚠️ прошивка < 2.5');
