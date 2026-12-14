@@ -58,13 +58,16 @@ function handleNodeRowClick(event, nodeId) {
 // Задачи удаления всех нод: их завершение уже показано в окне результата
 // удаления, поэтому повторное окно со списком узлов не открываем.
 const suppressedDeviceRemovalTasks = new Set();
+// Пока идёт удаление всех нод, любые окна «Удаление с устройства» из WebSocket
+// не показываем: результат уже показан в окне удаления.
+let suppressAllDeviceRemovalDialogs = false;
 
 function handleDeviceRemovalComplete(data) {
     console.log('Device removal completed:', data);
 
     const taskId = data && data.task_id;
-    if (taskId && suppressedDeviceRemovalTasks.has(taskId)) {
-        suppressedDeviceRemovalTasks.delete(taskId);
+    if (suppressAllDeviceRemovalDialogs || (taskId && suppressedDeviceRemovalTasks.has(taskId))) {
+        if (taskId) suppressedDeviceRemovalTasks.delete(taskId);
         if (typeof loadNodes === 'function') {
             setTimeout(() => loadNodes(), 1000);
         }
@@ -110,6 +113,10 @@ function handleDeviceRemovalComplete(data) {
 async function deleteSelectedNodes(removeFromDevice = true, skipConfirm = false, suppressCompletionDialog = false, clearStats = false) {
     const count = selectedNodes.size;
     if (count === 0) return;
+
+    // Удаление всех нод подавляет лишнее окно завершения; обычное удаление
+    // снова разрешает показ результата фоновой задачи.
+    suppressAllDeviceRemovalDialogs = !!suppressCompletionDialog;
     
     if (!skipConfirm) {
         const nodeNames = [];
@@ -250,6 +257,7 @@ async function deleteSelectedNodes(removeFromDevice = true, skipConfirm = false,
 async function removeSelectedFromDevice() {
     const count = selectedNodes.size;
     if (count === 0) return;
+    suppressAllDeviceRemovalDialogs = false;
     
     const nodeNames = [];
     for (const nodeId of selectedNodes) {

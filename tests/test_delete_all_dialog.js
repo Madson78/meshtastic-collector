@@ -60,6 +60,16 @@ function makeSandbox() {
     assert.ok(dialogs[0].details.includes('!aaa'));
 }
 
+// 2b. После удаления всех нод окно завершения не показывается даже без task_id.
+{
+    const { sandbox, dialogs } = makeSandbox();
+    vm.runInContext('suppressAllDeviceRemovalDialogs = true', sandbox);
+    sandbox.handleDeviceRemovalComplete({
+        results: { '!aaa': { success: true, message: 'ok' }, '!bbb': { success: true } },
+    });
+    assert.strictEqual(dialogs.length, 0, 'второе окно после удаления всех нод не должно открываться');
+}
+
 // 3. Удаление всех нод помечает task_id для подавления окна.
 {
     const { sandbox, dialogs } = makeSandbox();
