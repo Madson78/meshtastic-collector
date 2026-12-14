@@ -984,8 +984,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({'ok': False, 'error': 'invalid JSON'}, 400)
             node_ids = body.get('node_ids', [])
             remove_from_device = body.get('remove_from_device', True)
+            clear_stats = bool(body.get('clear_stats', False))
             
-            print(f"[DASH] 🗑️ Удаление {len(node_ids)} узлов, remove_from_device={remove_from_device}")
+            print(f"[DASH] 🗑️ Удаление {len(node_ids)} узлов, remove_from_device={remove_from_device}, clear_stats={clear_stats}")
             
             if not node_ids:
                 self._json({'ok': False, 'error': 'no node_ids'}, 400)
@@ -1003,7 +1004,11 @@ class Handler(BaseHTTPRequestHandler):
                     print(f"[DASH] Отправка части {part_num}/{total_parts} ({len(chunk)} узлов)")
                     
                     req = Request(f"{API_URL}/api/nodes/delete", 
-                                 data=json.dumps({'node_ids': chunk, 'remove_from_device': remove_from_device}).encode(),
+                                 data=json.dumps({
+                                     'node_ids': chunk,
+                                     'remove_from_device': remove_from_device,
+                                     'clear_stats': clear_stats,
+                                 }).encode(),
                                  method='POST')
                     req.add_header('Content-Type', 'application/json')
                     
@@ -1031,13 +1036,28 @@ class Handler(BaseHTTPRequestHandler):
                     'parts': total_parts,
                     'async': any(r.get('async', False) for r in all_results),
                     'sync': any(r.get('sync', False) for r in all_results),
+                    'device_removal_started': any(r.get('device_removal_started', False) for r in all_results),
+                    'reset_node_db': any(r.get('reset_node_db', False) for r in all_results),
+                    'reboot_expected': any(r.get('reboot_expected', False) for r in all_results),
+                    'local_node_kept': any(r.get('local_node_kept', False) for r in all_results),
+                    'stats_cleared': any(r.get('stats_cleared', False) for r in all_results),
                     'message': f'Удалено {total_deleted} узлов из БД. ' + 
                                ('Удаление с устройства запущено в фоне.' if remove_from_device else '')
                 }
                 
+                # Суммируем детальную статистику удаления из всех частей.
+                merged_details = {}
+                for r in all_results:
+                    for key, value in (r.get('details') or {}).items():
+                        if isinstance(value, (int, float)):
+                            merged_details[key] = merged_details.get(key, 0) + value
+                if merged_details:
+                    final_result['details'] = merged_details
+                
                 # Если есть асинхронные задачи, собираем task_id
                 task_ids = [r.get('task_id') for r in all_results if r.get('task_id')]
                 if task_ids:
+                    final_result['task_id'] = task_ids[0]
                     final_result['task_ids'] = task_ids
                     final_result['message'] += f' Task IDs: {", ".join(task_ids)}. Статус: /api/device_removal/status?task_id=...'
                 

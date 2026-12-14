@@ -166,8 +166,10 @@ async function deleteSelectedNodes(removeFromDevice = true, skipConfirm = false,
         const result = await response.json();
         
         if (result.ok) {
-            if (suppressCompletionDialog && result.task_id) {
-                suppressedDeviceRemovalTasks.add(String(result.task_id));
+            if (suppressCompletionDialog) {
+                const taskId = result.task_id || (Array.isArray(result.task_ids) && result.task_ids[0]);
+                if (taskId) suppressedDeviceRemovalTasks.add(String(taskId));
+                (result.task_ids || []).forEach(id => suppressedDeviceRemovalTasks.add(String(id)));
             }
             const detailsResult = result.details || {};
             

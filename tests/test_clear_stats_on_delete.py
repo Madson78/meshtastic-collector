@@ -1,4 +1,6 @@
 """Тест: удаление всех нод с clear_stats очищает накопленную статистику."""
+import io
+import json
 import os
 import sqlite3
 import sys
@@ -11,6 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import api
+import dashboard as dash
 
 MY_ID = '!5139b29b'
 OTHER_ID = '!aaaaaaaa'
@@ -97,6 +100,65 @@ class ClearStatsOnDeleteTests(unittest.TestCase):
         # Локальная нода и её позиция остаются.
         self.assertEqual(self.conn.execute("SELECT node_id FROM nodes").fetchall(), [(MY_ID,)])
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM positions").fetchone()[0], 1)
+
+    def test_dashboard_delete_passes_clear_stats_and_returns_fields(self):
+        captured = {}
+
+        class FakeResp:
+            def __init__(self, payload):
+                self.payload = payload
+            def read(self):
+                return json.dumps(self.payload).encode()
+
+        def fake_urlopen(req, timeout=0):
+            captured['url'] = req.full_url
+            captured['body'] = json.loads(req.data.decode())
+            return FakeResp({
+                'ok': True, 'deleted_count': 1, 'reset_node_db': True,
+                'reboot_expected': True, 'local_node_kept': True,
+                'device_removal_started': True, 'async': True, 'stats_cleared': True,
+                'task_id': 'task-42',
+                'details': {'nodes': 1, 'messages': 2, 'packets': 3, 'positions': 0, 'telemetry': 4, 'traceroutes': 0},
+            })
+
+        class Handler(dash.Handler):
+            def __init__(self, path, body):
+                self.path = path
+                raw = json.dumps(body).encode()
+                self.headers = {'Content-Length': str(len(raw))}
+                self.rfile = io.BytesIO(raw)
+                self.wfile = io.BytesIO()
+                self.status = None
+
+            def send_response(self, code):
+                self.status = code
+
+            def send_header(self, *args):
+                pass
+
+            def end_headers(self):
+                pass
+
+        old_urlopen = dash.urlopen
+        dash.urlopen = fake_urlopen
+        try:
+            handler = Handler('/api/nodes/delete', {
+                'node_ids': [MY_ID, OTHER_ID], 'remove_from_device': True, 'clear_stats': True,
+            })
+            handler.do_POST()
+            result = json.loads(handler.wfile.getvalue().decode())
+        finally:
+            dash.urlopen = old_urlopen
+
+        self.assertEqual(handler.status, 200)
+        self.assertEqual(captured['body']['clear_stats'], True)
+        self.assertEqual(captured['body']['node_ids'], [MY_ID, OTHER_ID])
+        self.assertEqual(result['stats_cleared'], True)
+        self.assertEqual(result['reset_node_db'], True)
+        self.assertEqual(result['task_id'], 'task-42')
+        self.assertEqual(result['task_ids'], ['task-42'])
+        self.assertEqual(result['details']['packets'], 3)
+        self.assertEqual(result['details']['telemetry'], 4)
 
 
 if __name__ == '__main__':

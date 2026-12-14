@@ -9,6 +9,18 @@ function setStatsNote(text) {
     if (el) el.textContent = text ? `· ${text}` : '';
 }
 
+function clearStatsChart() {
+    if (statsChart) {
+        statsChart.destroy();
+        statsChart = null;
+    }
+    const canvas = document.getElementById('packets-chart');
+    if (canvas && canvas.getContext) {
+        const ctx = canvas.getContext('2d');
+        if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+    }
+}
+
 // Статистика по пакетам — работает и в CLIENT, когда LOCAL_STATS не приходят
 async function loadComputedLocalStats() {
     try {
@@ -30,6 +42,7 @@ async function loadComputedLocalStats() {
         const series = d.series || [];
         if (!tbody) return;
         if (!series.length) {
+            clearStatsChart();
             tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;padding:40px;">📊 За последние 24 часа пакетов не было.</td></tr>';
             return;
         }
