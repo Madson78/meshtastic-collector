@@ -1834,6 +1834,10 @@ def onReceive(packet, interface):
 
 def onConnection(interface, topic=pub.AUTO_TOPIC):
     with interface_lock:
+        # Событие от старого (уже закрытого) интерфейса не должно перетирать
+        # состояние актуального подключения.
+        if current_interface is not None and interface is not current_interface:
+            return
         iface_ref[0] = interface
     nodes = interface.nodes or {}
     with get_db() as cur:
@@ -1939,6 +1943,11 @@ def onConnection(interface, topic=pub.AUTO_TOPIC):
 
 
 def onDisconnect(interface, topic=pub.AUTO_TOPIC):
+    with interface_lock:
+        # Событие потери связи от старого интерфейса игнорируем, если уже
+        # работает новое подключение.
+        if current_interface is not None and interface is not None and interface is not current_interface:
+            return
     print(f"⚠️ Отключение от устройства, пытаемся переподключиться...")
     interface_ready.clear()
     try:
@@ -1946,7 +1955,8 @@ def onDisconnect(interface, topic=pub.AUTO_TOPIC):
     except Exception:
         pass
     with interface_lock:
-        iface_ref[0] = None
+        if current_interface is None or interface is current_interface:
+            iface_ref[0] = None
 
 
 def close_interface_safe():
@@ -2497,17 +2507,27 @@ def main():
                     break
                 continue
             
+            lost_since = None
             while graceful.running and interface_ready.is_set():
                 # Защита от «зависшего» интерфейса: после обрыва TCP heartbeat
                 # может пересоздать сокет, но оставить myInfo=None без reader'а.
-                # В этом случае переподключаемся штатным циклом коллектора.
+                # Даём интерфейсу время на штатный реконнект и только если
+                # состояние не восстановилось за 10 секунд — переподключаемся
+                # штатным циклом коллектора.
                 my_info = getattr(interface, 'myInfo', None)
                 is_connected = getattr(interface, 'isConnected', None)
                 lost = my_info is None or (
                     is_connected is not None and hasattr(is_connected, 'is_set')
                     and not is_connected.is_set()
                 )
-                if lost:
+                if not lost:
+                    lost_since = None
+                    time.sleep(1)
+                    continue
+                now_ts = time.time()
+                if lost_since is None:
+                    lost_since = now_ts
+                if now_ts - lost_since >= 10:
                     print("⚠️ Интерфейс потерял соединение (myInfo отсутствует) — переподключаемся...")
                     interface_ready.clear()
                     break

@@ -185,6 +185,8 @@ class TCPInterface(StreamInterface):
                 self.socket.close()
             self.socket = None
             time.sleep(1)
+            if self._wantExit:
+                return
             self.myConnect()
             start_config = True
 
