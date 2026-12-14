@@ -4,10 +4,65 @@
 // Глобальная переменная для графика (доступна извне)
 let statsChart = null;
 
+function setStatsNote(text) {
+    const el = document.getElementById('stats-source-note');
+    if (el) el.textContent = text ? `· ${text}` : '';
+}
+
+// Статистика по пакетам — работает и в CLIENT, когда LOCAL_STATS не приходят
+async function loadComputedLocalStats() {
+    try {
+        const r = await fetch('/api/local_stats?hours=24');
+        const d = await r.json();
+        const t = d.totals || {};
+        setStatsNote('расчёт по пакетам (без LOCAL_STATS / ROUTER)');
+
+        const set = (id, value) => {
+            const el = document.getElementById(id);
+            if (el) el.textContent = value;
+        };
+        set('stats-tx-total', (t.num_packets_tx || 0).toLocaleString());
+        set('stats-rx-total', (t.num_packets_rx || 0).toLocaleString());
+        set('stats-bad-total', (t.num_packets_rx_bad || 0).toLocaleString());
+        set('stats-relay-total', t.num_tx_relay == null ? '—' : t.num_tx_relay.toLocaleString());
+
+        const tbody = document.getElementById('stats-table');
+        const series = d.series || [];
+        if (!tbody) return;
+        if (!series.length) {
+            tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;padding:40px;">📊 За последние 24 часа пакетов не было.</td></tr>';
+            return;
+        }
+        tbody.innerHTML = series.slice().reverse().map(s => `
+            <tr>
+                <td class="mono muted">${escapeHtml(s.hour ? formatDateTime(s.hour + ':00:00') : '—')}</td>
+                <td class="blue mono">${escapeHtml(getShortDisplayName(d.node_id))}</td>
+                <td class="green">${(s.num_packets_tx || 0).toLocaleString()}</td>
+                <td class="blue">${(s.num_packets_rx || 0).toLocaleString()}</td>
+                <td class="red">${(s.num_packets_rx_bad || 0).toLocaleString()}</td>
+                <td class="purple">—</td>
+                <td class="yellow">${t.num_online_nodes || 0}</td>
+                <td class="muted">${t.num_total_nodes || 0}</td>
+            </tr>
+        `).join('');
+
+        updateStatsChart(series.map(s => ({
+            ts: `${s.hour}:00:00`,
+            num_packets_tx: s.num_packets_tx,
+            num_packets_rx: s.num_packets_rx,
+            num_packets_rx_bad: s.num_packets_rx_bad
+        })));
+    } catch (e) {
+        console.error('loadComputedLocalStats error:', e);
+        const tbody = document.getElementById('stats-table');
+        if (tbody) tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;padding:40px;color:#f87171;">❌ Ошибка загрузки статистики</td></tr>';
+    }
+}
+
 // Функция загрузки статистики сети
 async function loadNetworkStats() {
     if (!window.myId) {
-        console.log('myId not ready yet');
+        await loadComputedLocalStats();
         return;
     }
     
@@ -18,12 +73,10 @@ async function loadNetworkStats() {
         const stats = await r.json();
         
         if (!stats || stats.length === 0) {
-            const tbody = document.getElementById('stats-table');
-            if (tbody) {
-                tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;padding:40px;">📊 Нет данных статистики. Убедитесь, что на устройстве включена отправка local_stats.</td></tr>';
-            }
+            await loadComputedLocalStats();
             return;
         }
+        setStatsNote('источник: LOCAL_STATS');
         
         const totals = stats.reduce((acc, s) => {
             acc.tx += s.num_packets_tx || 0;
@@ -47,7 +100,7 @@ async function loadNetworkStats() {
         if (tbody) {
             tbody.innerHTML = stats.reverse().map(s => `
                 <tr>
-                    <td class="mono muted">${s.ts.replace('T', ' ')}</td>
+                    <td class="mono muted">${formatDateTime(s.ts)}</td>
                     <td class="blue mono">${getShortDisplayName(s.node_id)}</td>
                     <td class="green">${(s.num_packets_tx || 0).toLocaleString()}</td>
                     <td class="blue">${(s.num_packets_rx || 0).toLocaleString()}</td>
@@ -83,10 +136,7 @@ function updateStatsChart(stats) {
     const ctx = canvas.getContext('2d');
     
     const lastStats = stats.slice(-50);
-    const labels = lastStats.map(s => {
-        const date = new Date(s.ts);
-        return date.toLocaleTimeString();
-    });
+    const labels = lastStats.map(s => formatDateTime(s.ts).slice(0, 8));
     
     const txData = lastStats.map(s => s.num_packets_tx || 0);
     const rxData = lastStats.map(s => s.num_packets_rx || 0);
@@ -129,7 +179,7 @@ function updateStatsChart(stats) {
         },
         options: {
             responsive: true,
-            maintainAspectRatio: true,
+            maintainAspectRatio: false,
             plugins: {
                 legend: {
                     position: 'top',
@@ -142,9 +192,8 @@ function updateStatsChart(stats) {
             },
             scales: {
                 y: {
-                    beginAtZero: true,
-                    grid: { color: '#262d3a' },
-                    title: { display: true, text: 'Количество пакетов', color: '#6b7280' }
+                    display: false,
+                    beginAtZero: true
                 },
                 x: {
                     grid: { color: '#262d3a' },

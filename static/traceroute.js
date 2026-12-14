@@ -1,14 +1,13 @@
 // ==================== МОДУЛЬ TRACEROUTE ====================
-// Все функции, связанные с traceroute, вынесены в отдельный файл
+// Версия 2.1 - обновление через WebSocket и быстрое появление узлов
 
 // Функция отправки traceroute
-async function sendTraceroute() {
-    const dest = document.getElementById('trace-dest').value;
+async function sendTraceroute(destOverride = null) {
+    const dest = destOverride || document.getElementById('trace-dest').value;
     if (!dest) {
         await showConfirmDialog({
             type: 'danger',
             title: 'Ошибка',
-            warning: '',
             message: 'Выберите узел для traceroute',
             confirmText: 'OK',
             cancelText: ''
@@ -26,18 +25,20 @@ async function sendTraceroute() {
             await showConfirmDialog({
                 type: 'success',
                 title: 'Готово!',
-                warning: '',
                 message: 'Traceroute отправлен',
                 confirmText: 'OK',
                 cancelText: ''
             });
             setTimeout(loadTraceroutes, 3000);
         } else {
+            const retryAfter = Number(d.retry_after) || 0;
+            const message = d.error === 'rate_limited'
+                ? `Прошивка разрешает traceroute не чаще одного раза в 30 секунд. Подождите ${retryAfter || 30} с.`
+                : (d.error || 'Не удалось отправить traceroute');
             await showConfirmDialog({
                 type: 'danger',
                 title: 'Ошибка',
-                warning: '',
-                message: d.error || 'Не удалось отправить traceroute',
+                message,
                 confirmText: 'OK',
                 cancelText: ''
             });
@@ -46,12 +47,31 @@ async function sendTraceroute() {
         await showConfirmDialog({
             type: 'danger',
             title: 'Ошибка',
-            warning: '',
             message: 'Нет связи с коллектором',
             confirmText: 'OK',
             cancelText: ''
         });
     }
+}
+
+// Отправка traceroute конкретному узлу (из контекстного меню).
+// Дополнительно выставляет узел в select на вкладке Traceroute.
+async function sendTracerouteTo(dest) {
+    if (!dest) return;
+    const select = document.getElementById('trace-dest');
+    if (select) {
+        let option = Array.from(select.options).find(o => o.value === dest);
+        if (!option) {
+            option = document.createElement('option');
+            option.value = dest;
+            option.textContent = typeof getShortDisplayName === 'function'
+                ? `${getShortDisplayName(dest)} (${dest})`
+                : dest;
+            select.appendChild(option);
+        }
+        select.value = dest;
+    }
+    return sendTraceroute(dest);
 }
 
 // Функция очистки всех traceroute
@@ -79,7 +99,6 @@ async function clearTraceroutes() {
             await showConfirmDialog({
                 type: 'success',
                 title: 'Готово!',
-                warning: '',
                 message: 'Данные traceroute очищены',
                 confirmText: 'OK',
                 cancelText: ''
@@ -89,7 +108,6 @@ async function clearTraceroutes() {
             await showConfirmDialog({
                 type: 'danger',
                 title: 'Ошибка',
-                warning: '',
                 message: result.error || 'Неизвестная ошибка',
                 confirmText: 'OK',
                 cancelText: ''
@@ -100,7 +118,6 @@ async function clearTraceroutes() {
         await showConfirmDialog({
             type: 'danger',
             title: 'Ошибка',
-            warning: '',
             message: e.message,
             confirmText: 'OK',
             cancelText: ''
@@ -133,7 +150,6 @@ async function loadTraceroutes() {
                 try {
                     routeData = JSON.parse(routeData);
                 } catch(e) {
-                    console.error('Ошибка парсинга route:', e);
                     routeData = null;
                 }
             }
@@ -148,6 +164,16 @@ async function loadTraceroutes() {
                 routeFrom = [...routeData].reverse();
             }
             
+            // Старые записи сохраняли «to»/«from» зеркально относительно
+            // from_id/to_id. Разворачиваем их: «ДО» должно идти от того,
+            // кто запросил traceroute, к цели.
+            if (routeTo.length > 0 && routeFrom.length > 0 &&
+                routeTo[0] === t.to_id && routeFrom[0] === t.from_id &&
+                t.from_id !== t.to_id) {
+                [routeTo, routeFrom] = [routeFrom, routeTo];
+                [snrTo, snrFrom] = [snrFrom, snrTo];
+            }
+            
             let hopsTo = -1;
             let hopsFrom = -1;
             
@@ -156,12 +182,12 @@ async function loadTraceroutes() {
             
             let routeToHtml = '—';
             if (routeTo.length > 0) {
-                routeToHtml = `<div class="route-hops"><span class="route-direction">→ ДО</span> ${routeTo.map(h => `<span class="route-hop">${getShortDisplayName(h) || h}</span>`).join(' → ')}</div>`;
+                routeToHtml = `<div class="route-hops"><span class="route-direction">→ ДО</span> ${routeTo.map(h => `<span class="route-hop">${escapeHtml(getShortDisplayName(h) || h)}</span>`).join(' → ')}</div>`;
             }
             
             let routeFromHtml = '';
             if (routeFrom.length > 0) {
-                routeFromHtml = `<div class="route-hops" style="margin-top:8px;"><span class="route-direction">← ОТ</span> ${routeFrom.map(h => `<span class="route-hop">${getShortDisplayName(h) || h}</span>`).join(' → ')}</div>`;
+                routeFromHtml = `<div class="route-hops" style="margin-top:8px;"><span class="route-direction">← ОТ</span> ${routeFrom.map(h => `<span class="route-hop">${escapeHtml(getShortDisplayName(h) || h)}</span>`).join(' → ')}</div>`;
             }
             
             let snrHtml = '';
@@ -172,7 +198,7 @@ async function loadTraceroutes() {
                 snrHtml += `<div style="font-size:10px;color:#60a5fa;">📡 SNR ОТ: ${snrFrom.map(s => s + 'dB').join(', ')}</div>`;
             }
             
-            const timeStr = t.ts ? t.ts.replace('T', ' ') : '';
+            const timeStr = t.ts ? formatDateTime(t.ts) : '';
             
             let hopsToDisplay = '';
             let hopsFromDisplay = '';
@@ -199,7 +225,7 @@ async function loadTraceroutes() {
             
             return `
                 <tr>
-                    <td class="mono muted">${timeStr}</td>
+                    <td class="mono muted">${escapeHtml(timeStr)}</td>
                     <td class="blue mono">${escapeHtml(getFullDisplayName(t.from_id))}</td>
                     <td class="green mono">${escapeHtml(getFullDisplayName(t.to_id))}</td>
                     <td class="route-cell">${routeToHtml}${routeFromHtml}${snrHtml}</td>
@@ -222,7 +248,22 @@ function updateTraceSelect() {
     const traceSelect = document.getElementById('trace-dest');
     if (!traceSelect) return;
     
-    const onlineNodes = (window.allNodes || []).filter(n => {
+    // Получаем узлы из глобальной переменной
+    let nodes = window.allNodes || [];
+    
+    // Если нет узлов, пробуем получить напрямую из app.js
+    if (nodes.length === 0 && typeof allNodes !== 'undefined') {
+        nodes = allNodes;
+    }
+    
+    if (nodes.length === 0) {
+        // Повторяем реже и только когда список узлов ещё не загружен
+        if (typeof loadNodes === 'function') loadNodes();
+        setTimeout(updateTraceSelect, 2000);
+        return;
+    }
+    
+    const onlineNodes = nodes.filter(n => {
         if (!n.id) return false;
         return isOnline(n.lastSeen);
     });
@@ -235,19 +276,45 @@ function updateTraceSelect() {
     
     const currentValue = traceSelect.value;
     
+    if (sortedNodes.length === 0) {
+        traceSelect.innerHTML = '<option value="">⚠️ Нет онлайн узлов</option>';
+        return;
+    }
+    
     traceSelect.innerHTML = '<option value="">🔍 Выберите узел...</option>' + 
         sortedNodes.map(n => {
             if (!n.id) return '';
             const shortName = n.shortName || (n.id ? n.id.slice(-4) : '????');
             const displayName = n.longName ? `${n.longName} (${shortName})` : n.id;
-            return `<option value="${n.id}">🟢 ${escapeHtml(displayName)}</option>`;
+            return `<option value="${escapeHtml(n.id)}">🟢 ${escapeHtml(displayName)}</option>`;
         }).join('');
     
     if (currentValue && sortedNodes.find(n => n.id === currentValue)) {
         traceSelect.value = currentValue;
     }
     
-    if (sortedNodes.length === 0) {
-        traceSelect.innerHTML = '<option value="">⚠️ Нет онлайн узлов</option>';
-    }
+    console.log('📡 Traceroute select updated with', sortedNodes.length, 'online nodes');
 }
+
+// Функция для быстрого обновления (вызывается из WebSocket)
+function refreshTraceSelect() {
+    setTimeout(updateTraceSelect, 50);
+}
+
+// Экспорт функций в глобальную область
+window.sendTraceroute = sendTraceroute;
+window.sendTracerouteTo = sendTracerouteTo;
+window.clearTraceroutes = clearTraceroutes;
+window.loadTraceroutes = loadTraceroutes;
+window.updateTraceSelect = updateTraceSelect;
+window.refreshTraceSelect = refreshTraceSelect;
+
+// Периодическое обновление списка узлов (каждые 30 секунд как fallback)
+setInterval(updateTraceSelect, 30000);
+
+// Обновляем список при загрузке страницы
+document.addEventListener('DOMContentLoaded', function() {
+    setTimeout(updateTraceSelect, 500);
+});
+
+console.log('✅ Traceroute module v2.1 loaded');

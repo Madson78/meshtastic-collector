@@ -1,0 +1,20 @@
+[Unit]
+Description=Meshtastic Collector
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/Mesh3_build
+# Зависимости ставятся в venv проекта: bash /home/Mesh3_build/scripts/install_deps.sh
+# Стартовый скрипт сам находит Python с зависимостями. Если окружении в другом
+# месте — раскомментируйте и укажите путь:
+# Environment=MESH_PYTHON=/path/to/venv/bin/python
+ExecStart=/home/Mesh3_build/scripts/start-collector.sh
+Restart=always
+RestartSec=10
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

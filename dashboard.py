@@ -1,79 +1,238 @@
 #!/usr/bin/env python3
 """
 Meshtastic веб-дашборд с чатом, traceroute, ботом и каналами
-HTML вынесен в отдельный файл static/index.html
-Запуск: python3 mesh_dashboard.py
-Открыть: http://<IP>:8080
-Версия 2.5 - синхронизация состояния бота при удалении узлов и очистке чатов
+Версия 3.0 - поддержка массового удаления узлов с разбивкой на части
 """
 
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import sqlite3
 import json
 import os
 import threading
 import time
 from urllib.request import urlopen, Request
-from urllib.error import URLError
-from urllib.parse import urlparse, parse_qs
-from datetime import datetime
+from urllib.error import URLError, HTTPError
+from urllib.parse import urlparse, parse_qs, unquote
+from datetime import datetime, timedelta
+from bot_state_lock import bot_state_lock, atomic_write_json
+import logutil
+import app_config
+import project_log
 
-DB_PATH = "mesh_data.db"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = app_config.get_db_path()
 WEB_PORT = 8080
 API_URL = "http://127.0.0.1:8765"
 WS_URL = "ws://127.0.0.1:8766"
-STATIC_DIR = "static"
-BOT_STATE_FILE = "bot_state.json"
+STATIC_DIR = os.path.join(BASE_DIR, "static")
+BOT_STATE_FILE = os.path.join(BASE_DIR, "bot_state.json")
+MAP_TILE_CACHE_DIR = os.path.join(BASE_DIR, "map_tiles")
+MAP_TILE_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+MAP_TILE_USER_AGENT = "Mesh3-Meshtastic-Dashboard/1.0 (local node map)"
+_map_tile_lock = threading.Lock()
 
 DEBUG = True
+
+# Размер чанка для массового удаления
+DELETE_CHUNK_SIZE = 100
+MAX_QUERY_LIMIT = 500
+
+_request_connections = threading.local()
+
+
+def db_connect():
+    """Соединение, автоматически закрываемое в конце запроса."""
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    if not hasattr(_request_connections, 'conns'):
+        _request_connections.conns = []
+    _request_connections.conns.append(conn)
+    return conn
+
+
+def parse_query_limit(qs, default=100):
+    try:
+        value = int(qs.get('limit', [str(default)])[0])
+    except (ValueError, TypeError, IndexError):
+        return default
+    if value <= 0:
+        return default
+    return min(value, MAX_QUERY_LIMIT)
+
+
+def resolve_static_path(path):
+    """Преобразовать URL-путь в файл внутри STATIC_DIR или вернуть None.
+
+    Защита от path traversal: путь нормализуется (включая %2e%2e и ведущий
+    '/'), после чего проверяется, что результат остаётся внутри static/.
+    """
+    if not path or '\x00' in path:
+        return None
+    path = unquote(path.split('?', 1)[0].split('#', 1)[0]).lstrip('/')
+    root = os.path.realpath(STATIC_DIR)
+    filepath = os.path.realpath(os.path.join(root, path))
+    if filepath != root and not filepath.startswith(root + os.sep):
+        return None
+    return filepath
+
+
+def parse_map_tile_path(path):
+    """Разобрать /api/map/tile/{z}/{x}/{y}.png -> (z, x, y) или None."""
+    prefix = '/api/map/tile/'
+    if not path or not path.startswith(prefix):
+        return None
+    tail = path[len(prefix):].split('?', 1)[0].split('#', 1)[0]
+    if tail.endswith('.png'):
+        tail = tail[:-4]
+    parts = tail.split('/')
+    if len(parts) != 3:
+        return None
+    try:
+        z, x, y = (int(p, 10) for p in parts)
+    except (TypeError, ValueError):
+        return None
+    if not (0 <= z <= 19):
+        return None
+    n = 1 << z
+    if not (0 <= x < n and 0 <= y < n):
+        return None
+    return z, x, y
+
+
+def resolve_map_tile_path(z, x, y):
+    """Путь кэша плитки; z/x/y уже провалидированы."""
+    return os.path.join(MAP_TILE_CACHE_DIR, str(int(z)), str(int(x)), f"{int(y)}.png")
+
+
+def fetch_map_tile(z, x, y):
+    """Вернуть PNG плитки из кэша или скачать с OSM (с кэшированием)."""
+    n = 1 << int(z)
+    if not (0 <= int(z) <= 19 and 0 <= int(x) < n and 0 <= int(y) < n):
+        raise ValueError('invalid tile coordinates')
+    path = resolve_map_tile_path(z, x, y)
+    if os.path.isfile(path):
+        try:
+            with open(path, 'rb') as f:
+                data = f.read()
+            if data.startswith(b'\x89PNG\r\n\x1a\n'):
+                return data
+        except OSError:
+            pass
+    url = MAP_TILE_URL.format(z=z, x=x, y=y)
+    req = Request(url, headers={
+        'User-Agent': MAP_TILE_USER_AGENT,
+        'Accept': 'image/png,image/*;q=0.8',
+    })
+    with urlopen(req, timeout=12) as resp:
+        data = resp.read(1024 * 1024 + 1)
+    if not data or len(data) > 1024 * 1024:
+        raise RuntimeError('invalid tile size')
+    if not data.startswith(b'\x89PNG\r\n\x1a\n'):
+        raise RuntimeError('tile is not PNG')
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    with _map_tile_lock:
+        with open(tmp, 'wb') as f:
+            f.write(data)
+        os.replace(tmp, path)
+    return data
+
+
+def read_json_body(handler):
+    try:
+        length = int(handler.headers.get('Content-Length', 0))
+        raw = handler.rfile.read(length) if length > 0 else b'{}'
+        return json.loads(raw or b'{}')
+    except (ValueError, TypeError) as e:
+        debug_print(f"Invalid JSON body: {e}")
+        return None
+
+
+def ensure_db_tables():
+    conn = db_connect()
+    try:
+        conn.execute("CREATE TABLE IF NOT EXISTS last_read (node_id TEXT PRIMARY KEY, last_read_time TEXT)")
+        conn.commit()
+    finally:
+        conn.close()
+
 
 def debug_print(msg):
     if DEBUG:
         print(f"[DEBUG] {msg}")
 
 def reset_bot_state_for_chat(chat_type, chat_id=None):
-    """Сбрасывает состояние бота для конкретного чата"""
     try:
         if not os.path.exists(BOT_STATE_FILE):
             return False
-        
-        with open(BOT_STATE_FILE, 'r') as f:
-            state = json.load(f)
-        
-        updated = False
-        
-        if chat_type == "broadcast":
-            if state.get("broadcast_last_id", 0) != 0:
+
+        with bot_state_lock(BOT_STATE_FILE):
+            with open(BOT_STATE_FILE, 'r') as f:
+                state = json.load(f)
+
+            updated = False
+
+            if chat_type == "all":
                 state["broadcast_last_id"] = 0
+                state["channels"] = {}
+                state["private"] = {}
                 updated = True
-                debug_print(f"Сброшено состояние Broadcast чата")
-        
-        elif chat_type == "channel" and chat_id is not None:
-            channel_key = str(chat_id)
-            if channel_key in state.get("channels", {}):
-                del state["channels"][channel_key]
-                updated = True
-                debug_print(f"Сброшено состояние канала #{chat_id}")
-        
-        elif chat_type == "private" and chat_id is not None:
-            if chat_id in state.get("private", {}):
-                del state["private"][chat_id]
-                updated = True
-                debug_print(f"Сброшено состояние личного чата с {chat_id}")
-        
-        if updated:
-            with open(BOT_STATE_FILE, 'w') as f:
-                json.dump(state, f, indent=2)
-            debug_print(f"✅ Состояние бота обновлено для {chat_type}:{chat_id}")
-        
-        return updated
+                debug_print("Сброшено состояние бота целиком")
+
+            elif chat_type == "broadcast":
+                if state.get("broadcast_last_id", 0) != 0:
+                    state["broadcast_last_id"] = 0
+                    updated = True
+                    debug_print("Сброшено состояние Broadcast чата")
+
+            elif chat_type == "channel" and chat_id is not None:
+                channel_key = str(chat_id)
+                if channel_key in state.get("channels", {}):
+                    del state["channels"][channel_key]
+                    updated = True
+                    debug_print(f"Сброшено состояние канала #{chat_id}")
+
+            elif chat_type == "private" and chat_id is not None:
+                if chat_id in state.get("private", {}):
+                    del state["private"][chat_id]
+                    updated = True
+                    debug_print(f"Сброшено состояние личного чата с {chat_id}")
+
+            if updated:
+                atomic_write_json(BOT_STATE_FILE, state)
+                debug_print(f"✅ Состояние бота обновлено для {chat_type}:{chat_id}")
+
+            return updated
     except Exception as e:
         debug_print(f"Ошибка сброса состояния бота: {e}")
         return False
 
+def format_psk_for_display(has_psk, psk_preview):
+    if not has_psk:
+        return "🔓 Открытый"
+    if psk_preview:
+        if psk_preview.startswith('🔒') or psk_preview.startswith('🔓'):
+            return psk_preview
+        return f"🔒 {psk_preview}"
+    return "🔒 Зашифрованный"
+
 class Handler(BaseHTTPRequestHandler):
-    def log_message(self, *a): pass
-    
+    def log_request(self, code='-', size='-'):
+        logutil.log_access(self, code, size)
+
+    def log_message(self, fmt, *args):
+        logutil.log_event('http', message=fmt % args)
+
+    def finish(self):
+        conns = getattr(_request_connections, 'conns', [])
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        _request_connections.conns = []
+        super().finish()
+
     def _json(self, data, code=200):
         body = json.dumps(data, ensure_ascii=False, default=str).encode()
         self.send_response(code)
@@ -82,14 +241,14 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
     
     def _serve_static(self, path):
-        filepath = os.path.join(STATIC_DIR, path)
-        if os.path.exists(filepath) and os.path.isfile(filepath):
+        filepath = resolve_static_path(path)
+        if filepath and os.path.isfile(filepath):
             self.send_response(200)
-            if path.endswith('.css'):
+            if filepath.endswith('.css'):
                 self.send_header('Content-Type', 'text/css')
-            elif path.endswith('.html'):
+            elif filepath.endswith('.html'):
                 self.send_header('Content-Type', 'text/html')
-            elif path.endswith('.js'):
+            elif filepath.endswith('.js'):
                 self.send_header('Content-Type', 'application/javascript')
             else:
                 self.send_header('Content-Type', 'application/octet-stream')
@@ -99,28 +258,57 @@ class Handler(BaseHTTPRequestHandler):
             return True
         return False
     
-    def _proxy_request(self, path, method='GET', data=None, content_type='application/json'):
-        """Проксирует запрос к API коллектора"""
+    def _proxy_request(self, path, method='GET', data=None, content_type='application/json', timeout=30):
         try:
             url = f"{API_URL}{path}"
             req = Request(url, data=data, method=method)
             req.add_header('Content-Type', content_type)
             if self.headers.get('Authorization'):
                 req.add_header('Authorization', self.headers.get('Authorization'))
-            resp = urlopen(req, timeout=30)
+            resp = urlopen(req, timeout=timeout)
             return resp.read()
         except Exception as e:
             debug_print(f"Proxy error for {path}: {e}")
             raise
     
+    def _proxy_json(self, path, method='GET', timeout=10):
+        try:
+            length = int(self.headers.get('Content-Length', 0))
+            data = self.rfile.read(length) if method == 'POST' and length > 0 else None
+            raw = self._proxy_request(path, method=method, data=data, timeout=timeout)
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(raw)
+        except Exception as e:
+            self._json({'ok': False, 'error': str(e)}, 502)
+
+    def _handle_map_tile(self):
+        parsed = parse_map_tile_path(self.path)
+        if not parsed:
+            return self._json({'ok': False, 'error': 'invalid tile coordinates'}, 400)
+        z, x, y = parsed
+        try:
+            data = fetch_map_tile(z, x, y)
+        except Exception as e:
+            debug_print(f"Map tile error {z}/{x}/{y}: {e}")
+            return self._json({'ok': False, 'error': 'tile unavailable'}, 502)
+        self.send_response(200)
+        self.send_header('Content-Type', 'image/png')
+        self.send_header('Cache-Control', 'public, max-age=86400')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_GET(self):
-        # --- СТАТИЧЕСКИЕ ФАЙЛЫ ---
+        if self.path.startswith('/api/map/tile/'):
+            return self._handle_map_tile()
+
         if self.path.startswith('/static/'):
             static_path = self.path[8:]
             if self._serve_static(static_path):
                 return
         
-        # --- ГЛАВНАЯ СТРАНИЦА ---
         if self.path == '/':
             if self._serve_static('index.html'):
                 return
@@ -130,7 +318,6 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"<h1>Error: static/index.html not found</h1>")
             return
         
-        # --- Health check (прокси к коллектору) ---
         if self.path == '/health':
             try:
                 req = Request(f"{API_URL}/health")
@@ -140,27 +327,33 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({'status': 'unhealthy', 'collector': 'offline'}, 503)
             return
         
-        # --- API запросы к данным (из локальной БД) ---
-        
-        # Список узлов
+        # API запросы к локальной БД
         if self.path == '/api/nodes':
+            # Авторитетные данные — у коллектора: он пишет в ту же БД
             try:
-                conn = sqlite3.connect(DB_PATH)
+                raw = self._proxy_request('/nodes', timeout=10)
+                if raw:
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+            except Exception:
+                pass
+            try:
+                conn = db_connect()
                 conn.row_factory = sqlite3.Row
                 nodes_rows = conn.execute("""
                     SELECT node_id, long_name, short_name, hw_model, role, last_seen 
-                    FROM nodes 
-                    WHERE node_id IS NOT NULL AND node_id != ''
+                    FROM nodes WHERE node_id IS NOT NULL AND node_id != ''
                     ORDER BY last_seen DESC
                 """).fetchall()
                 
                 positions = {}
                 try:
                     pos_rows = conn.execute("""
-                        SELECT node_id, latitude, longitude 
-                        FROM positions 
-                        WHERE node_id IN (SELECT DISTINCT node_id FROM positions)
-                        ORDER BY ts DESC
+                        SELECT node_id, latitude, longitude FROM positions 
+                        WHERE node_id IN (SELECT DISTINCT node_id FROM positions) ORDER BY ts DESC
                     """).fetchall()
                     for row in pos_rows:
                         if row['node_id'] not in positions:
@@ -171,22 +364,19 @@ class Handler(BaseHTTPRequestHandler):
                 telemetry = {}
                 try:
                     tele_rows = conn.execute("""
-                        SELECT node_id, battery_level, voltage 
-                        FROM telemetry 
-                        WHERE node_id IN (SELECT DISTINCT node_id FROM telemetry)
-                        ORDER BY ts DESC
+                        SELECT node_id, battery_level, voltage FROM telemetry 
+                        WHERE node_id IN (SELECT DISTINCT node_id FROM telemetry) ORDER BY ts DESC
                     """).fetchall()
                     for row in tele_rows:
                         if row['node_id'] not in telemetry:
-                            telemetry[row['node_id']] = {
-                                'batteryLevel': row['battery_level'],
-                                'voltage': row['voltage']
-                            }
+                            telemetry[row['node_id']] = {'batteryLevel': row['battery_level'], 'voltage': row['voltage']}
                 except:
                     pass
                 
                 result = []
                 for r in nodes_rows:
+                    if app_config.is_ignored_service_node(r['node_id']):
+                        continue
                     node_data = {
                         'id': r['node_id'],
                         'longName': r['long_name'] or r['node_id'],
@@ -208,41 +398,27 @@ class Handler(BaseHTTPRequestHandler):
                 debug_print(f"Error in /api/nodes: {e}")
                 return self._json([])
         
-        # Непрочитанные сообщения (разделяем приватные каналы и личные чаты)
         if self.path == '/api/unread':
-            conn = sqlite3.connect(DB_PATH)
+            conn = db_connect()
             conn.row_factory = sqlite3.Row
             
-            # Получаем ID нашей ноды
             my_id_row = conn.execute("SELECT from_id FROM messages WHERE outgoing=1 ORDER BY ts DESC LIMIT 1").fetchone()
             my_id = my_id_row[0] if my_id_row else 'me'
             
-            # Создаем таблицу если нет
             conn.execute("CREATE TABLE IF NOT EXISTS last_read (node_id TEXT PRIMARY KEY, last_read_time TEXT)")
-            
             result = {}
             
-            # 1. ПРИВАТНЫЕ КАНАЛЫ (channel > 0) - групповые чаты с PSK
             channel_rows = conn.execute("""
                 SELECT channel, COUNT(*) as cnt, MAX(ts) as last_ts
-                FROM messages 
-                WHERE channel > 0 
-                  AND outgoing = 0
-                GROUP BY channel
+                FROM messages WHERE channel > 0 AND outgoing = 0 GROUP BY channel
             """).fetchall()
             
             for row in channel_rows:
                 channel_id = f"channel_{row['channel']}"
-                last_read = conn.execute(
-                    "SELECT last_read_time FROM last_read WHERE node_id = ?", 
-                    (channel_id,)
-                ).fetchone()
-                
+                last_read = conn.execute("SELECT last_read_time FROM last_read WHERE node_id = ?", (channel_id,)).fetchone()
                 if last_read and last_read['last_read_time']:
                     cnt = conn.execute("""
-                        SELECT COUNT(*) as cnt
-                        FROM messages 
-                        WHERE channel = ? AND outgoing = 0 AND ts > ?
+                        SELECT COUNT(*) as cnt FROM messages WHERE channel = ? AND outgoing = 0 AND ts > ?
                     """, (row['channel'], last_read['last_read_time'])).fetchone()
                     if cnt and cnt['cnt'] > 0:
                         result[channel_id] = cnt['cnt']
@@ -250,39 +426,23 @@ class Handler(BaseHTTPRequestHandler):
                     if row['cnt'] > 0:
                         result[channel_id] = row['cnt']
             
-            # 2. ЛИЧНЫЕ ЧАТЫ (channel = 0, не broadcast) - переписка один на один
             private_rows = conn.execute("""
-                SELECT 
-                    CASE 
-                        WHEN from_id = ? THEN to_id
-                        ELSE from_id
-                    END as contact_id,
-                    COUNT(*) as cnt,
-                    MAX(ts) as last_ts
-                FROM messages 
-                WHERE (to_id NOT IN ('broadcast', '^all', '') OR to_id IS NULL)
-                  AND (channel = 0 OR channel IS NULL)
-                  AND outgoing = 0
-                  AND from_id != ?
+                SELECT CASE WHEN from_id = ? THEN to_id ELSE from_id END as contact_id,
+                       COUNT(*) as cnt, MAX(ts) as last_ts
+                FROM messages WHERE (to_id NOT IN ('broadcast', '^all', '') OR to_id IS NULL)
+                  AND (channel = 0 OR channel IS NULL) AND outgoing = 0 AND from_id != ?
                 GROUP BY contact_id
             """, (my_id, my_id)).fetchall()
             
             for row in private_rows:
                 contact_id = row['contact_id']
                 if contact_id and contact_id not in ('broadcast', '^all', ''):
-                    last_read = conn.execute(
-                        "SELECT last_read_time FROM last_read WHERE node_id = ?", 
-                        (contact_id,)
-                    ).fetchone()
-                    
+                    last_read = conn.execute("SELECT last_read_time FROM last_read WHERE node_id = ?", (contact_id,)).fetchone()
                     if last_read and last_read['last_read_time']:
                         cnt = conn.execute("""
-                            SELECT COUNT(*) as cnt
-                            FROM messages 
+                            SELECT COUNT(*) as cnt FROM messages 
                             WHERE ((from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?))
-                              AND (channel = 0 OR channel IS NULL)
-                              AND outgoing = 0
-                              AND ts > ?
+                              AND (channel = 0 OR channel IS NULL) AND outgoing = 0 AND ts > ?
                         """, (contact_id, my_id, my_id, contact_id, last_read['last_read_time'])).fetchone()
                         if cnt and cnt['cnt'] > 0:
                             result[contact_id] = cnt['cnt']
@@ -290,29 +450,20 @@ class Handler(BaseHTTPRequestHandler):
                         if row['cnt'] > 0:
                             result[contact_id] = row['cnt']
             
-            # 3. BROADCAST ЧАТ
-            broadcast_last_read = conn.execute(
-                "SELECT last_read_time FROM last_read WHERE node_id = 'broadcast'"
-            ).fetchone()
-            
+            broadcast_last_read = conn.execute("SELECT last_read_time FROM last_read WHERE node_id = 'broadcast'").fetchone()
             if broadcast_last_read and broadcast_last_read['last_read_time']:
                 cnt = conn.execute("""
-                    SELECT COUNT(*) as cnt
-                    FROM messages 
+                    SELECT COUNT(*) as cnt FROM messages 
                     WHERE (to_id IN ('broadcast', '^all', '') OR to_id IS NULL)
-                      AND (channel = 0 OR channel IS NULL)
-                      AND outgoing = 0
-                      AND ts > ?
+                      AND (channel = 0 OR channel IS NULL) AND outgoing = 0 AND ts > ?
                 """, (broadcast_last_read['last_read_time'],)).fetchone()
                 if cnt and cnt['cnt'] > 0:
                     result['broadcast'] = cnt['cnt']
             else:
                 cnt = conn.execute("""
-                    SELECT COUNT(*) as cnt
-                    FROM messages 
+                    SELECT COUNT(*) as cnt FROM messages 
                     WHERE (to_id IN ('broadcast', '^all', '') OR to_id IS NULL)
-                      AND (channel = 0 OR channel IS NULL)
-                      AND outgoing = 0
+                      AND (channel = 0 OR channel IS NULL) AND outgoing = 0
                 """).fetchone()
                 if cnt and cnt['cnt'] > 0:
                     result['broadcast'] = cnt['cnt']
@@ -320,96 +471,75 @@ class Handler(BaseHTTPRequestHandler):
             conn.close()
             return self._json(result)
         
-        # Время последних ЛИЧНЫХ сообщений
         if self.path == '/api/last_private_time':
-            conn = sqlite3.connect(DB_PATH)
+            conn = db_connect()
             my_id_row = conn.execute("SELECT from_id FROM messages WHERE outgoing=1 ORDER BY ts DESC LIMIT 1").fetchone()
             my_id = my_id_row[0] if my_id_row else 'me'
-            
             rows = conn.execute("""
-                SELECT 
-                    CASE 
-                        WHEN from_id = ? THEN to_id
-                        ELSE from_id
-                    END as contact_id,
-                    MAX(ts) as last_time
-                FROM messages 
-                WHERE (to_id NOT IN ('broadcast', '^all', '') OR to_id IS NULL)
-                  AND (channel = 0 OR channel IS NULL)
-                  AND from_id != ?
-                GROUP BY contact_id
+                SELECT CASE WHEN from_id = ? THEN to_id ELSE from_id END as contact_id, MAX(ts) as last_time
+                FROM messages WHERE (to_id NOT IN ('broadcast', '^all', '') OR to_id IS NULL)
+                  AND (channel = 0 OR channel IS NULL) AND from_id != ? GROUP BY contact_id
             """, (my_id, my_id)).fetchall()
-            
-            result = {}
-            for row in rows:
-                contact_id = row[0]
-                if contact_id and contact_id not in ('broadcast', '^all', ''):
-                    result[contact_id] = row[1]
+            result = {row[0]: row[1] for row in rows if row[0] and row[0] not in ('broadcast', '^all', '')}
             conn.close()
             return self._json(result)
         
-        # Сообщения канала (приватного)
         if self.path.startswith('/api/messages/channel'):
             qs = parse_qs(urlparse(self.path).query)
             channel = qs.get('channel', [None])[0]
-            lim = int(qs.get('limit', ['100'])[0])
+            lim = parse_query_limit(qs)
             if channel is None:
                 return self._json({'error': 'channel required'}, 400)
-            conn = sqlite3.connect(DB_PATH)
+            conn = db_connect()
             conn.row_factory = sqlite3.Row
             rows = conn.execute("""
-                SELECT id, ts, from_id, to_id, text, outgoing, hops_away, channel
+                SELECT id, ts, from_id, to_id, text, outgoing, hops_away, channel, packet_id, reply_id
                 FROM messages WHERE channel = ? ORDER BY ts DESC LIMIT ?
             """, (int(channel), lim)).fetchall()
             conn.close()
             return self._json([dict(r) for r in reversed(rows)])
         
-        # Broadcast сообщения
         if self.path.startswith('/api/messages/broadcast'):
             qs = parse_qs(urlparse(self.path).query)
-            lim = int(qs.get('limit', ['100'])[0])
-            conn = sqlite3.connect(DB_PATH)
+            lim = parse_query_limit(qs)
+            conn = db_connect()
             conn.row_factory = sqlite3.Row
             rows = conn.execute("""
-                SELECT id, ts, from_id, to_id, text, outgoing, hops_away
-                FROM messages 
-                WHERE (to_id IN ('broadcast', '^all', '') OR to_id IS NULL)
-                  AND (channel = 0 OR channel IS NULL)
-                ORDER BY ts DESC LIMIT ?
+                SELECT id, ts, from_id, to_id, text, outgoing, hops_away, packet_id, reply_id
+                FROM messages WHERE (to_id IN ('broadcast', '^all', '') OR to_id IS NULL)
+                  AND (channel = 0 OR channel IS NULL) ORDER BY ts DESC LIMIT ?
             """, (lim,)).fetchall()
             conn.close()
             return self._json([dict(r) for r in reversed(rows)])
         
-        # Личные сообщения
         if self.path.startswith('/api/messages/private'):
             qs = parse_qs(urlparse(self.path).query)
             dest = qs.get('dest', [''])[0]
-            lim = int(qs.get('limit', ['100'])[0])
-            conn = sqlite3.connect(DB_PATH)
+            lim = parse_query_limit(qs)
+            conn = db_connect()
             conn.row_factory = sqlite3.Row
+            my_id_row = conn.execute(
+                "SELECT from_id FROM messages WHERE outgoing=1 ORDER BY ts DESC LIMIT 1"
+            ).fetchone()
+            my_id = my_id_row[0] if my_id_row else None
             if dest:
                 rows = conn.execute("""
-                    SELECT id, ts, from_id, to_id, text, outgoing, hops_away
-                    FROM messages 
-                    WHERE ((from_id=? AND to_id NOT IN ('broadcast', '^all', '')) 
-                        OR (to_id=? AND to_id NOT IN ('broadcast', '^all', '')))
-                      AND (channel = 0 OR channel IS NULL)
-                    ORDER BY ts DESC LIMIT ?
-                """, (dest, dest, lim)).fetchall()
+                    SELECT id, ts, from_id, to_id, text, outgoing, hops_away, packet_id, reply_id
+                    FROM messages WHERE ((from_id=? AND to_id=?) OR (from_id=? AND to_id=?))
+                      AND (channel = 0 OR channel IS NULL) ORDER BY ts DESC LIMIT ?
+                """, (my_id, dest, dest, my_id, lim)).fetchall()
             else:
                 rows = conn.execute("""
-                    SELECT id, ts, from_id, to_id, text, outgoing, hops_away
-                    FROM messages 
-                    WHERE to_id NOT IN ('broadcast', '^all', '')
-                      AND (channel = 0 OR channel IS NULL)
-                    ORDER BY ts DESC LIMIT ?
-                """, (lim,)).fetchall()
+                    SELECT id, ts, from_id, to_id, text, outgoing, hops_away, packet_id, reply_id
+                    FROM messages WHERE (from_id=? OR to_id=?)
+                      AND to_id NOT IN ('broadcast', '^all', '')
+                      AND (channel = 0 OR channel IS NULL) ORDER BY ts DESC LIMIT ?
+                """, (my_id, my_id, lim)).fetchall()
             conn.close()
             return self._json([dict(r) for r in reversed(rows)])
         
-        # Статистика
         if self.path == '/api/data':
-            conn = sqlite3.connect(DB_PATH)
+            conn = db_connect()
             try:
                 nodes = conn.execute("SELECT COUNT(*) FROM nodes WHERE node_id IS NOT NULL").fetchone()[0]
                 msgs = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
@@ -419,18 +549,15 @@ class Handler(BaseHTTPRequestHandler):
             conn.close()
             return self._json({'stats': {'nodes': nodes, 'messages': msgs}})
         
-        # Моя нода
         if self.path == '/api/me':
-            conn = sqlite3.connect(DB_PATH)
+            conn = db_connect()
             row = conn.execute("SELECT from_id FROM messages WHERE outgoing=1 ORDER BY ts DESC LIMIT 1").fetchone()
             conn.close()
             if row:
                 return self._json({'id': row[0]})
             return self._json({'id': 'me'})
         
-        # --- Прокси GET запросы к коллектору ---
-        
-        # Конфигурация бота
+        # Прокси GET запросы к коллектору
         if self.path == '/api/bot/config':
             try:
                 data = self._proxy_request('/api/bot/config')
@@ -439,24 +566,25 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(data)
             except Exception as e:
-                debug_print(f"Bot config error: {e}")
                 self._json({'enabled': True, 'rules': {}}, 200)
             return
         
-        # Каналы
         if self.path == '/api/channels':
             try:
                 data = self._proxy_request('/channels')
+                channels_data = json.loads(data)
+                if 'channels' in channels_data:
+                    for ch in channels_data['channels']:
+                        if 'psk_preview' in ch:
+                            ch['psk_display'] = format_psk_for_display(ch.get('has_psk', False), ch.get('psk_preview', ''))
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
                 self.end_headers()
-                self.wfile.write(data)
+                self.wfile.write(json.dumps(channels_data).encode())
             except Exception as e:
-                debug_print(f"Channels error: {e}")
                 self._json({'error': 'collector offline', 'channels': []}, 503)
             return
         
-        # Обновление каналов
         if self.path == '/api/channels/refresh':
             try:
                 data = self._proxy_request('/channels/refresh')
@@ -465,11 +593,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(data)
             except Exception as e:
-                debug_print(f"Channels refresh error: {e}")
                 self._json({'error': 'collector offline'}, 503)
             return
         
-        # LoRa конфиг
         if self.path == '/api/lora_config':
             try:
                 data = self._proxy_request('/lora_config')
@@ -478,11 +604,20 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(data)
             except Exception as e:
-                debug_print(f"LoRa config error: {e}")
+                self._json({'error': 'collector offline'}, 503)
+            return
+
+        if self.path == '/api/device_config':
+            try:
+                data = self._proxy_request('/device_config')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(data)
+            except Exception as e:
                 self._json({'error': 'collector offline'}, 503)
             return
         
-        # Моя конфигурация
         if self.path == '/api/myconfig':
             try:
                 data = self._proxy_request('/myconfig')
@@ -491,11 +626,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(data)
             except Exception as e:
-                debug_print(f"Config error: {e}")
                 self._json({'error': 'collector offline'}, 503)
             return
         
-        # Статистика сети
         if self.path.startswith('/api/network_stats'):
             try:
                 data = self._proxy_request(self.path)
@@ -504,11 +637,20 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(data)
             except Exception as e:
-                debug_print(f"Network stats error: {e}")
                 self._json([], 200)
             return
         
-        # Traceroutes
+        if self.path.startswith('/api/local_stats'):
+            try:
+                data = self._proxy_request(self.path)
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(data)
+            except Exception as e:
+                self._json({'source': 'packets', 'totals': {}, 'series': []}, 200)
+            return
+        
         if self.path == '/traceroutes' or self.path.startswith('/traceroutes?'):
             try:
                 data = self._proxy_request(self.path)
@@ -522,20 +664,15 @@ class Handler(BaseHTTPRequestHandler):
                         except:
                             pass
                     if isinstance(route, list) and route:
-                        item['route'] = {
-                            'to': route,
-                            'from': list(reversed(route)) if len(route) > 1 else route
-                        }
+                        item['route'] = {'to': route, 'from': list(reversed(route)) if len(route) > 1 else route}
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
                 self.end_headers()
                 self.wfile.write(json.dumps(traces).encode())
             except Exception as e:
-                debug_print(f"Traceroutes error: {e}")
                 self._json([], 200)
             return
         
-        # Статус отладки
         if self.path == '/api/debug_status':
             try:
                 data = self._proxy_request('/api/debug_status')
@@ -544,52 +681,31 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(data)
             except Exception as e:
-                debug_print(f"Debug status error: {e}")
                 self._json({'debug_packets': False, 'debug_outgoing': False}, 200)
             return
         
-        # Отладка непрочитанных
         if self.path == '/api/debug_unread':
-            conn = sqlite3.connect(DB_PATH)
+            conn = db_connect()
             conn.row_factory = sqlite3.Row
-            
             my_id_row = conn.execute("SELECT from_id FROM messages WHERE outgoing=1 ORDER BY ts DESC LIMIT 1").fetchone()
             my_id = my_id_row[0] if my_id_row else 'me'
-            
             last_reads = conn.execute("SELECT * FROM last_read").fetchall()
-            
             channels = conn.execute("""
                 SELECT channel, COUNT(*) as cnt, MAX(ts) as last_ts
-                FROM messages WHERE channel > 0 AND outgoing = 0
-                GROUP BY channel
+                FROM messages WHERE channel > 0 AND outgoing = 0 GROUP BY channel
             """).fetchall()
-            
             private = conn.execute("""
-                SELECT 
-                    CASE 
-                        WHEN from_id = ? THEN to_id
-                        ELSE from_id
-                    END as contact,
-                    COUNT(*) as cnt,
-                    MAX(ts) as last_ts
-                FROM messages 
-                WHERE (to_id NOT IN ('broadcast', '^all', '') OR to_id IS NULL)
-                  AND (channel = 0 OR channel IS NULL)
-                  AND outgoing = 0
-                  AND from_id != ?
-                GROUP BY contact
+                SELECT CASE WHEN from_id = ? THEN to_id ELSE from_id END as contact,
+                       COUNT(*) as cnt, MAX(ts) as last_ts
+                FROM messages WHERE (to_id NOT IN ('broadcast', '^all', '') OR to_id IS NULL)
+                  AND (channel = 0 OR channel IS NULL) AND outgoing = 0 AND from_id != ? GROUP BY contact
             """, (my_id, my_id)).fetchall()
-            
             broadcast = conn.execute("""
                 SELECT COUNT(*) as cnt, MAX(ts) as last_ts
-                FROM messages 
-                WHERE (to_id IN ('broadcast', '^all', '') OR to_id IS NULL)
-                  AND (channel = 0 OR channel IS NULL)
-                  AND outgoing = 0
+                FROM messages WHERE (to_id IN ('broadcast', '^all', '') OR to_id IS NULL)
+                  AND (channel = 0 OR channel IS NULL) AND outgoing = 0
             """).fetchone()
-            
             conn.close()
-            
             return self._json({
                 'last_read': [dict(r) for r in last_reads],
                 'channels': [dict(r) for r in channels],
@@ -598,191 +714,182 @@ class Handler(BaseHTTPRequestHandler):
                 'my_id': my_id
             })
         
+        if self.path.startswith('/api/telemetry_history'):
+            try:
+                data = self._proxy_request(self.path)
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(data)
+            except Exception as e:
+                self._json([], 200)
+            return
+        
+        if self.path == '/api/nodes_with_changes':
+            try:
+                data = self._proxy_request('/api/nodes_with_changes')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(data)
+            except Exception as e:
+                self._json([], 200)
+            return
+        
+        if self.path == '/api/node_name_changes':
+            try:
+                data = self._proxy_request('/api/node_name_changes')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(data)
+            except Exception as e:
+                self._json([], 200)
+            return
+        
+        if self.path == '/api/message_status':
+            try:
+                data = self._proxy_request(self.path)
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(data)
+            except Exception as e:
+                self._json({}, 200)
+            return
+        
+        if self.path == '/api/validate_name':
+            try:
+                data = self._proxy_request(self.path, method='GET')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(data)
+            except Exception as e:
+                self._json({'valid': False, 'error': 'collector offline'}, 503)
+            return
+        
+        if self.path.startswith('/api/device_removal/status'):
+            try:
+                data = self._proxy_request(self.path)
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(data)
+            except Exception as e:
+                self._json({'tasks': [], 'active_tasks': 0}, 200)
+            return
+
+        if (self.path.startswith('/api/chat_notifications')
+                or self.path.startswith('/api/packets')
+                or self.path.startswith('/api/updater')
+                or self.path.startswith('/api/firmware')
+                or self.path.startswith('/api/display/')):
+            return self._proxy_json(self.path)
+
         self.send_response(404)
         self.end_headers()
     
-    def _check_unread_messages(self, conn, node_id):
-        """Проверяет наличие непрочитанных сообщений для указанного чата"""
-        if node_id == 'broadcast':
-            last_read = conn.execute(
-                "SELECT last_read_time FROM last_read WHERE node_id = ?", 
-                ('broadcast',)
-            ).fetchone()
-            
-            if last_read and last_read[0]:
-                cnt = conn.execute("""
-                    SELECT COUNT(*) as cnt
-                    FROM messages 
-                    WHERE (to_id IN ('broadcast', '^all', '') OR to_id IS NULL)
-                      AND (channel = 0 OR channel IS NULL)
-                      AND outgoing = 0
-                      AND ts > ?
-                """, (last_read[0],)).fetchone()
-                return cnt and cnt[0] > 0
-            else:
-                cnt = conn.execute("""
-                    SELECT COUNT(*) as cnt
-                    FROM messages 
-                    WHERE (to_id IN ('broadcast', '^all', '') OR to_id IS NULL)
-                      AND (channel = 0 OR channel IS NULL)
-                      AND outgoing = 0
-                """).fetchone()
-                return cnt and cnt[0] > 0
-                
-        elif node_id.startswith('channel_'):
-            channel_idx = int(node_id.split('_')[1])
-            last_read = conn.execute(
-                "SELECT last_read_time FROM last_read WHERE node_id = ?", 
-                (node_id,)
-            ).fetchone()
-            
-            if last_read and last_read[0]:
-                cnt = conn.execute("""
-                    SELECT COUNT(*) as cnt
-                    FROM messages 
-                    WHERE channel = ? 
-                      AND outgoing = 0
-                      AND ts > ?
-                """, (channel_idx, last_read[0])).fetchone()
-                return cnt and cnt[0] > 0
-            else:
-                cnt = conn.execute("""
-                    SELECT COUNT(*) as cnt
-                    FROM messages 
-                    WHERE channel = ? AND outgoing = 0
-                """, (channel_idx,)).fetchone()
-                return cnt and cnt[0] > 0
-                
-        else:
-            # Личный чат
-            my_id_row = conn.execute(
-                "SELECT from_id FROM messages WHERE outgoing=1 ORDER BY ts DESC LIMIT 1"
-            ).fetchone()
-            my_id = my_id_row[0] if my_id_row else 'me'
-            
-            last_read = conn.execute(
-                "SELECT last_read_time FROM last_read WHERE node_id = ?", 
-                (node_id,)
-            ).fetchone()
-            
-            if last_read and last_read[0]:
-                cnt = conn.execute("""
-                    SELECT COUNT(*) as cnt
-                    FROM messages 
-                    WHERE ((from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?))
-                      AND (channel = 0 OR channel IS NULL)
-                      AND outgoing = 0
-                      AND ts > ?
-                """, (node_id, my_id, my_id, node_id, last_read[0])).fetchone()
-                return cnt and cnt[0] > 0
-            else:
-                cnt = conn.execute("""
-                    SELECT COUNT(*) as cnt
-                    FROM messages 
-                    WHERE ((from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?))
-                      AND (channel = 0 OR channel IS NULL)
-                      AND outgoing = 0
-                """, (node_id, my_id, my_id, node_id)).fetchone()
-                return cnt and cnt[0] > 0
-    
-    def _remove_node_from_bot_state(self, node_id):
-        """Удаляет узел из состояния бота"""
-        try:
-            if not os.path.exists(BOT_STATE_FILE):
-                return False
-            
-            with open(BOT_STATE_FILE, 'r') as f:
-                state = json.load(f)
-            
-            updated = False
-            
-            # Удаляем из private чатов
-            if "private" in state and node_id in state["private"]:
-                del state["private"][node_id]
-                updated = True
-                debug_print(f"🗑️ Удален узел {node_id} из private чатов бота")
-            
-            if updated:
-                with open(BOT_STATE_FILE, 'w') as f:
-                    json.dump(state, f, indent=2)
-                debug_print(f"✅ Состояние бота обновлено после удаления узла {node_id}")
-            
-            return updated
-        except Exception as e:
-            debug_print(f"Ошибка удаления узла из состояния бота: {e}")
-            return False
-    
     def do_POST(self):
-        # --- ЛОКАЛЬНЫЕ POST ЗАПРОСЫ (обрабатываем сами) ---
-        
-        # Отметка прочитанных - ТОЛЬКО если есть непрочитанные сообщения
         if self.path == '/api/mark_read':
             length = int(self.headers.get('Content-Length', 0))
-            body = json.loads(self.rfile.read(length))
+            body = read_json_body(self)
+            if body is None:
+                return self._json({'ok': False, 'error': 'invalid JSON'}, 400)
             node_id = body.get('node_id', '')
-            
             if node_id:
-                conn = sqlite3.connect(DB_PATH)
+                conn = db_connect()
                 current_time = datetime.now().isoformat(timespec='seconds')
-                
                 # Проверяем наличие непрочитанных сообщений
-                has_unread = self._check_unread_messages(conn, node_id)
+                if node_id == 'broadcast':
+                    last_read = conn.execute("SELECT last_read_time FROM last_read WHERE node_id = ?", ('broadcast',)).fetchone()
+                    if last_read and last_read[0]:
+                        cnt = conn.execute("""
+                            SELECT COUNT(*) as cnt FROM messages 
+                            WHERE (to_id IN ('broadcast', '^all', '') OR to_id IS NULL)
+                              AND (channel = 0 OR channel IS NULL) AND outgoing = 0 AND ts > ?
+                        """, (last_read[0],)).fetchone()
+                        has_unread = cnt and cnt[0] > 0
+                    else:
+                        cnt = conn.execute("""
+                            SELECT COUNT(*) as cnt FROM messages 
+                            WHERE (to_id IN ('broadcast', '^all', '') OR to_id IS NULL)
+                              AND (channel = 0 OR channel IS NULL) AND outgoing = 0
+                        """).fetchone()
+                        has_unread = cnt and cnt[0] > 0
+                elif node_id.startswith('channel_'):
+                    channel_idx = int(node_id.split('_')[1])
+                    last_read = conn.execute("SELECT last_read_time FROM last_read WHERE node_id = ?", (node_id,)).fetchone()
+                    if last_read and last_read[0]:
+                        cnt = conn.execute("""
+                            SELECT COUNT(*) as cnt FROM messages WHERE channel = ? AND outgoing = 0 AND ts > ?
+                        """, (channel_idx, last_read[0])).fetchone()
+                        has_unread = cnt and cnt[0] > 0
+                    else:
+                        cnt = conn.execute("SELECT COUNT(*) as cnt FROM messages WHERE channel = ? AND outgoing = 0", (channel_idx,)).fetchone()
+                        has_unread = cnt and cnt[0] > 0
+                else:
+                    my_id_row = conn.execute("SELECT from_id FROM messages WHERE outgoing=1 ORDER BY ts DESC LIMIT 1").fetchone()
+                    my_id = my_id_row[0] if my_id_row else 'me'
+                    last_read = conn.execute("SELECT last_read_time FROM last_read WHERE node_id = ?", (node_id,)).fetchone()
+                    if last_read and last_read[0]:
+                        cnt = conn.execute("""
+                            SELECT COUNT(*) as cnt FROM messages 
+                            WHERE ((from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?))
+                              AND (channel = 0 OR channel IS NULL) AND outgoing = 0 AND ts > ?
+                        """, (node_id, my_id, my_id, node_id, last_read[0])).fetchone()
+                        has_unread = cnt and cnt[0] > 0
+                    else:
+                        cnt = conn.execute("""
+                            SELECT COUNT(*) as cnt FROM messages 
+                            WHERE ((from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?))
+                              AND (channel = 0 OR channel IS NULL) AND outgoing = 0
+                        """, (node_id, my_id, my_id, node_id)).fetchone()
+                        has_unread = cnt and cnt[0] > 0
                 
-                # Обновляем время last_read ТОЛЬКО если есть непрочитанные
                 if has_unread:
-                    conn.execute("""
-                        INSERT OR REPLACE INTO last_read (node_id, last_read_time) 
-                        VALUES (?, ?)
-                    """, (node_id, current_time))
+                    conn.execute("INSERT OR REPLACE INTO last_read (node_id, last_read_time) VALUES (?, ?)", (node_id, current_time))
                     conn.commit()
-                    debug_print(f"✅ Marked as read: {node_id} at {current_time} (had {has_unread} unread)")
                     conn.close()
                     return self._json({'ok': True, 'had_unread': True})
                 else:
-                    debug_print(f"⏭️ Mark as read skipped for {node_id}: no unread messages")
                     conn.close()
                     return self._json({'ok': True, 'had_unread': False})
             else:
                 return self._json({'ok': False, 'error': 'no node_id'}, 400)
         
-        # Очистка traceroute (локальная)
         if self.path == '/api/clear_traceroutes':
             try:
-                conn = sqlite3.connect(DB_PATH)
+                conn = db_connect()
                 conn.execute("DELETE FROM traceroutes")
                 conn.commit()
                 conn.close()
-                print(f"[{datetime.now().isoformat(timespec='seconds')}] 🗑️ Данные traceroute очищены")
                 self._json({'ok': True})
             except Exception as e:
-                debug_print(f"Clear traceroutes error: {e}")
                 self._json({'ok': False, 'error': str(e)}, 500)
             return
         
-        # --- ОЧИСТКА ЧАТА С СИНХРОНИЗАЦИЕЙ БОТА ---
-        
-        # Очистка чата по получателю
         if self.path == '/api/clear_chat_by_dest':
             length = int(self.headers.get('Content-Length', 0))
-            body = json.loads(self.rfile.read(length))
+            body = read_json_body(self)
+            if body is None:
+                return self._json({'ok': False, 'error': 'invalid JSON'}, 400)
             dest = body.get('dest', 'broadcast')
             keep_days = body.get('keep_days', 0)
-            
             try:
-                conn = sqlite3.connect(DB_PATH)
+                conn = db_connect()
                 cursor = conn.cursor()
                 deleted_messages = 0
                 chat_type = "broadcast"
                 chat_id = None
-                
+                cutoff = (datetime.now() - timedelta(days=keep_days)).isoformat(timespec='seconds') if keep_days > 0 else None
                 if dest == 'broadcast':
                     if keep_days > 0:
                         cursor.execute("""
                             DELETE FROM messages 
                             WHERE (to_id IN ('broadcast', '^all', '') OR to_id IS NULL)
-                              AND (channel = 0 OR channel IS NULL)
-                              AND ts < datetime('now', ?)
-                        """, (f'-{keep_days} days',))
+                              AND (channel = 0 OR channel IS NULL) AND ts < ?
+                        """, (cutoff,))
                     else:
                         cursor.execute("""
                             DELETE FROM messages 
@@ -791,34 +898,24 @@ class Handler(BaseHTTPRequestHandler):
                         """)
                     deleted_messages = cursor.rowcount
                     chat_type = "broadcast"
-                    print(f"[{datetime.now().isoformat(timespec='seconds')}] 🧹 Очистка Broadcast чата, удалено {deleted_messages} сообщений")
-                    
                 elif dest.startswith('channel_'):
                     channel_idx = int(dest.split('_')[1])
                     if keep_days > 0:
-                        cursor.execute("""
-                            DELETE FROM messages 
-                            WHERE channel = ? AND ts < datetime('now', ?)
-                        """, (channel_idx, f'-{keep_days} days'))
+                        cursor.execute("DELETE FROM messages WHERE channel = ? AND ts < ?", (channel_idx, cutoff))
                     else:
                         cursor.execute("DELETE FROM messages WHERE channel = ?", (channel_idx,))
                     deleted_messages = cursor.rowcount
                     chat_type = "channel"
                     chat_id = channel_idx
-                    print(f"[{datetime.now().isoformat(timespec='seconds')}] 🧹 Очистка канала #{channel_idx}, удалено {deleted_messages} сообщений")
-                    
                 else:
-                    # Личный чат
                     my_id_row = cursor.execute("SELECT from_id FROM messages WHERE outgoing=1 ORDER BY ts DESC LIMIT 1").fetchone()
                     my_id = my_id_row[0] if my_id_row else 'me'
-                    
                     if keep_days > 0:
                         cursor.execute("""
                             DELETE FROM messages 
                             WHERE ((from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?))
-                              AND (channel = 0 OR channel IS NULL)
-                              AND ts < datetime('now', ?)
-                        """, (dest, my_id, my_id, dest, f'-{keep_days} days'))
+                              AND (channel = 0 OR channel IS NULL) AND ts < ?
+                        """, (dest, my_id, my_id, dest, cutoff))
                     else:
                         cursor.execute("""
                             DELETE FROM messages 
@@ -828,342 +925,298 @@ class Handler(BaseHTTPRequestHandler):
                     deleted_messages = cursor.rowcount
                     chat_type = "private"
                     chat_id = dest
-                    print(f"[{datetime.now().isoformat(timespec='seconds')}] 🧹 Очистка личного чата с {dest}, удалено {deleted_messages} сообщений")
-                
                 conn.commit()
                 conn.close()
-                
-                # Сбрасываем состояние бота если были удалены сообщения
-                bot_state_reset = False
                 if deleted_messages > 0:
-                    bot_state_reset = reset_bot_state_for_chat(chat_type, chat_id)
-                    if bot_state_reset:
-                        print(f"[{datetime.now().isoformat(timespec='seconds')}] 🤖 Состояние бота сброшено для {chat_type}:{chat_id}")
-                
+                    reset_bot_state_for_chat(chat_type, chat_id)
                 try:
+                    import websocket as ws_module
                     ws_module.notify_chat_cleared(dest, deleted_messages)
                 except:
                     pass
-                
-                return self._json({
-                    'ok': True,
-                    'deleted_messages': deleted_messages,
-                    'dest': dest,
-                    'bot_state_reset': bot_state_reset,
-                    'message': f'Очищено {deleted_messages} сообщений'
-                })
-                
+                return self._json({'ok': True, 'deleted_messages': deleted_messages, 'dest': dest, 'message': f'Очищено {deleted_messages} сообщений'})
             except Exception as e:
-                print(f"[ERROR] Clear chat error: {e}")
-                import traceback
-                traceback.print_exc()
                 return self._json({'ok': False, 'error': str(e)}, 500)
         
-        # Полная очистка всего чата
         if self.path == '/api/clear_chat':
             length = int(self.headers.get('Content-Length', 0))
-            body = json.loads(self.rfile.read(length)) if length > 0 else b'{}'
+            body = read_json_body(self)
+            if body is None:
+                return self._json({'ok': False, 'error': 'invalid JSON'}, 400)
             keep_days = body.get('keep_days', 0)
-            
             try:
-                conn = sqlite3.connect(DB_PATH)
+                cutoff_all = (datetime.now() - timedelta(days=keep_days)).isoformat(timespec='seconds') if keep_days > 0 else None
+                conn = db_connect()
                 cursor = conn.cursor()
-                
                 if keep_days > 0:
-                    cursor.execute("""
-                        DELETE FROM messages 
-                        WHERE ts < datetime('now', ?)
-                    """, (f'-{keep_days} days',))
+                    cursor.execute("DELETE FROM messages WHERE ts < ?", (cutoff_all,))
                     messages_deleted = cursor.rowcount
-                    
-                    cursor.execute("""
-                        DELETE FROM packets 
-                        WHERE ts < datetime('now', ?)
-                    """, (f'-{keep_days} days',))
+                    cursor.execute("DELETE FROM packets WHERE ts < ?", (cutoff_all,))
                     packets_deleted = cursor.rowcount
                 else:
                     cursor.execute("DELETE FROM messages")
                     messages_deleted = cursor.rowcount
-                    
                     cursor.execute("DELETE FROM packets")
                     packets_deleted = cursor.rowcount
-                
                 conn.commit()
                 conn.close()
-                
-                print(f"[{datetime.now().isoformat(timespec='seconds')}] 🗑️ Полная очистка чата: удалено сообщений={messages_deleted}, пакетов={packets_deleted}")
-                
-                # При полной очистке сбрасываем состояние бота для всех чатов
-                bot_state_reset = False
                 if messages_deleted > 0:
-                    bot_state_reset = reset_bot_state_for_chat("all")
-                    if bot_state_reset:
-                        print(f"[{datetime.now().isoformat(timespec='seconds')}] 🤖 Состояние бота полностью сброшено")
-                
+                    reset_bot_state_for_chat("all")
                 try:
+                    import websocket as ws_module
                     ws_module.notify_chat_cleared('all', messages_deleted)
                 except:
                     pass
-                
-                return self._json({
-                    'ok': True,
-                    'deleted_messages': messages_deleted,
-                    'deleted_packets': packets_deleted,
-                    'bot_state_reset': bot_state_reset,
-                    'message': f'Очищено {messages_deleted} сообщений и {packets_deleted} пакетов'
-                })
-                
+                return self._json({'ok': True, 'deleted_messages': messages_deleted, 'deleted_packets': packets_deleted, 'message': f'Очищено {messages_deleted} сообщений и {packets_deleted} пакетов'})
             except Exception as e:
-                print(f"[ERROR] Clear all chat error: {e}")
                 return self._json({'ok': False, 'error': str(e)}, 500)
         
-        # --- УДАЛЕНИЕ УЗЛОВ С СИНХРОНИЗАЦИЕЙ БОТА ---
-        
-        # Удаление узлов
+        # Удаление узлов - с поддержкой массового удаления (разбивка на части)
         if self.path == '/api/nodes/delete':
             length = int(self.headers.get('Content-Length', 0))
-            body = json.loads(self.rfile.read(length))
+            
+            if length > 10 * 1024 * 1024:  # 10 MB
+                self._json({'ok': False, 'error': 'Request too large'}, 400)
+                return
+            
+            body = read_json_body(self)
+            if body is None:
+                return self._json({'ok': False, 'error': 'invalid JSON'}, 400)
             node_ids = body.get('node_ids', [])
+            remove_from_device = body.get('remove_from_device', True)
+            
+            print(f"[DASH] 🗑️ Удаление {len(node_ids)} узлов, remove_from_device={remove_from_device}")
             
             if not node_ids:
-                return self._json({'ok': False, 'error': 'no node_ids'}, 400)
+                self._json({'ok': False, 'error': 'no node_ids'}, 400)
+                return
             
             try:
-                conn = sqlite3.connect(DB_PATH)
-                cursor = conn.cursor()
+                # Разбиваем на части для массового удаления
+                all_results = []
+                total_deleted = 0
+                total_parts = (len(node_ids) + DELETE_CHUNK_SIZE - 1) // DELETE_CHUNK_SIZE
                 
-                # Для каждого удаляемого узла удаляем из состояния бота
-                bot_state_updated = False
-                for node_id in node_ids:
-                    if self._remove_node_from_bot_state(node_id):
-                        bot_state_updated = True
-                
-                placeholders = ','.join('?' * len(node_ids))
-                
-                cursor.execute(f"DELETE FROM messages WHERE from_id IN ({placeholders}) OR to_id IN ({placeholders})", 
-                               node_ids + node_ids)
-                messages_deleted = cursor.rowcount
-                
-                cursor.execute(f"DELETE FROM packets WHERE from_id IN ({placeholders}) OR to_id IN ({placeholders})", 
-                               node_ids + node_ids)
-                packets_deleted = cursor.rowcount
-                
-                cursor.execute(f"DELETE FROM positions WHERE node_id IN ({placeholders})", node_ids)
-                positions_deleted = cursor.rowcount
-                
-                cursor.execute(f"DELETE FROM telemetry WHERE node_id IN ({placeholders})", node_ids)
-                telemetry_deleted = cursor.rowcount
-                
-                cursor.execute(f"DELETE FROM traceroutes WHERE from_id IN ({placeholders}) OR to_id IN ({placeholders})", 
-                               node_ids + node_ids)
-                traceroutes_deleted = cursor.rowcount
-                
-                cursor.execute(f"DELETE FROM certificates WHERE node_id IN ({placeholders})", node_ids)
-                certificates_deleted = cursor.rowcount
-                
-                cursor.execute(f"DELETE FROM network_stats WHERE node_id IN ({placeholders})", node_ids)
-                stats_deleted = cursor.rowcount
-                
-                cursor.execute(f"DELETE FROM last_read WHERE node_id IN ({placeholders})", node_ids)
-                last_read_deleted = cursor.rowcount
-                
-                # Очищаем last_read для broadcast если удаляем все сообщения
-                if messages_deleted > 0:
-                    # Проверяем, остались ли сообщения в broadcast
-                    broadcast_count = cursor.execute("""
-                        SELECT COUNT(*) FROM messages 
-                        WHERE (to_id IN ('broadcast', '^all', '') OR to_id IS NULL)
-                          AND (channel = 0 OR channel IS NULL)
-                    """).fetchone()[0]
+                for i in range(0, len(node_ids), DELETE_CHUNK_SIZE):
+                    chunk = node_ids[i:i + DELETE_CHUNK_SIZE]
+                    part_num = i // DELETE_CHUNK_SIZE + 1
+                    print(f"[DASH] Отправка части {part_num}/{total_parts} ({len(chunk)} узлов)")
                     
-                    if broadcast_count == 0:
-                        cursor.execute("DELETE FROM last_read WHERE node_id = 'broadcast'")
-                        debug_print("Очищен broadcast из last_read (нет сообщений)")
+                    req = Request(f"{API_URL}/api/nodes/delete", 
+                                 data=json.dumps({'node_ids': chunk, 'remove_from_device': remove_from_device}).encode(),
+                                 method='POST')
+                    req.add_header('Content-Type', 'application/json')
+                    
+                    if self.headers.get('Authorization'):
+                        req.add_header('Authorization', self.headers.get('Authorization'))
+                    
+                    # Увеличенный таймаут для больших частей
+                    timeout = 120 if len(chunk) > 50 else 60
+                    resp = urlopen(req, timeout=timeout)
+                    resp_data = json.loads(resp.read())
+                    
+                    all_results.append(resp_data)
+                    total_deleted += resp_data.get('deleted_count', 0)
+                    
+                    # Небольшая пауза между частями
+                    if part_num < total_parts:
+                        time.sleep(1)
                 
-                cursor.execute(f"DELETE FROM nodes WHERE node_id IN ({placeholders})", node_ids)
-                nodes_deleted = cursor.rowcount
+                # Объединяем результаты
+                failed_parts = [i + 1 for i, r in enumerate(all_results) if not r.get('ok', False)]
+                final_result = {
+                    'ok': not failed_parts,
+                    'failed_parts': failed_parts,
+                    'deleted_count': total_deleted,
+                    'parts': total_parts,
+                    'async': any(r.get('async', False) for r in all_results),
+                    'sync': any(r.get('sync', False) for r in all_results),
+                    'message': f'Удалено {total_deleted} узлов из БД. ' + 
+                               ('Удаление с устройства запущено в фоне.' if remove_from_device else '')
+                }
                 
-                conn.commit()
-                conn.close()
+                # Если есть асинхронные задачи, собираем task_id
+                task_ids = [r.get('task_id') for r in all_results if r.get('task_id')]
+                if task_ids:
+                    final_result['task_ids'] = task_ids
+                    final_result['message'] += f' Task IDs: {", ".join(task_ids)}. Статус: /api/device_removal/status?task_id=...'
                 
-                for node_id in node_ids:
-                    try:
-                        ws_module.notify_node_deleted(node_id)
-                    except:
-                        pass
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(json.dumps(final_result).encode())
                 
-                print(f"[{datetime.now().isoformat(timespec='seconds')}] 🗑️ Удалены узлы: {node_ids}")
-                return self._json({
-                    'ok': True,
-                    'deleted_count': nodes_deleted,
-                    'bot_state_updated': bot_state_updated,
-                    'details': {
-                        'nodes': nodes_deleted,
-                        'messages': messages_deleted,
-                        'packets': packets_deleted,
-                        'positions': positions_deleted,
-                        'telemetry': telemetry_deleted,
-                        'traceroutes': traceroutes_deleted,
-                        'certificates': certificates_deleted,
-                        'network_stats': stats_deleted,
-                        'last_read': last_read_deleted
-                    }
-                })
+            except URLError as e:
+                print(f"[DASH] ❌ Ошибка связи с коллектором: {e}")
+                self._json({'ok': False, 'error': 'collector offline', 'message': 'Коллектор временно недоступен'}, 200)
             except Exception as e:
-                print(f"[ERROR] Delete nodes error: {e}")
-                import traceback
-                traceback.print_exc()
-                return self._json({'ok': False, 'error': str(e)}, 500)
-        
-        # --- ПРОКСИ POST ЗАПРОСОВ БОТА К КОЛЛЕКТОРУ ---
-        
-        if self.path == '/api/bot/toggle':
-            length = int(self.headers.get('Content-Length', 0))
-            body = self.rfile.read(length)
-            try:
-                resp_data = self._proxy_request('/api/bot/toggle', method='POST', data=body)
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(resp_data)
-            except Exception as e:
-                debug_print(f"Bot toggle error: {e}")
-                self._json({'ok': False, 'error': 'collector offline'}, 503)
-            return
-
-        if self.path == '/api/bot/rule/toggle':
-            length = int(self.headers.get('Content-Length', 0))
-            body = self.rfile.read(length)
-            try:
-                resp_data = self._proxy_request('/api/bot/rule/toggle', method='POST', data=body)
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(resp_data)
-            except Exception as e:
-                debug_print(f"Bot rule toggle error: {e}")
-                self._json({'ok': False, 'error': 'collector offline'}, 503)
-            return
-
-        if self.path == '/api/bot/broadcast/toggle':
-            length = int(self.headers.get('Content-Length', 0))
-            body = self.rfile.read(length)
-            try:
-                resp_data = self._proxy_request('/api/bot/broadcast/toggle', method='POST', data=body)
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(resp_data)
-            except Exception as e:
-                debug_print(f"Bot broadcast toggle error: {e}")
-                self._json({'ok': False, 'error': 'collector offline'}, 503)
-            return
-
-        if self.path == '/api/bot/channels/toggle':
-            length = int(self.headers.get('Content-Length', 0))
-            body = self.rfile.read(length)
-            try:
-                resp_data = self._proxy_request('/api/bot/channels/toggle', method='POST', data=body)
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(resp_data)
-            except Exception as e:
-                debug_print(f"Bot channels toggle error: {e}")
-                self._json({'ok': False, 'error': 'collector offline'}, 503)
-            return
-
-        if self.path == '/api/bot/private/toggle':
-            length = int(self.headers.get('Content-Length', 0))
-            body = self.rfile.read(length)
-            try:
-                resp_data = self._proxy_request('/api/bot/private/toggle', method='POST', data=body)
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(resp_data)
-            except Exception as e:
-                debug_print(f"Bot private toggle error: {e}")
-                self._json({'ok': False, 'error': 'collector offline'}, 503)
-            return
-
-        if self.path == '/api/bot/reset':
-            length = int(self.headers.get('Content-Length', 0))
-            body = self.rfile.read(length)
-            try:
-                resp_data = self._proxy_request('/api/bot/reset', method='POST', data=body)
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(resp_data)
-            except Exception as e:
-                debug_print(f"Bot reset error: {e}")
-                self._json({'ok': False, 'error': 'collector offline'}, 503)
-            return
-
-        # --- ПРОКСИ ОСТАЛЬНЫХ POST ЗАПРОСОВ К КОЛЛЕКТОРУ ---
-        
-        # Отправка сообщения
-        if self.path == '/send':
-            length = int(self.headers.get('Content-Length', 0))
-            body = self.rfile.read(length)
-            try:
-                resp_data = self._proxy_request('/send', method='POST', data=body)
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(resp_data)
-            except Exception as e:
-                debug_print(f"Send error: {e}")
-                self._json({'ok': False, 'error': 'collector offline'}, 503)
+                print(f"[DASH] ❌ Ошибка: {e}")
+                self._json({'ok': False, 'error': str(e)}, 500)
             return
         
-        # Traceroute
-        if self.path == '/traceroute':
+        if self.path == '/api/validate_name':
             length = int(self.headers.get('Content-Length', 0))
             body = self.rfile.read(length)
             try:
-                resp_data = self._proxy_request('/traceroute', method='POST', data=body)
+                resp_data = self._proxy_request('/api/validate_name', method='POST', data=body)
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
                 self.end_headers()
                 self.wfile.write(resp_data)
             except Exception as e:
-                debug_print(f"Traceroute error: {e}")
-                self._json({'ok': False, 'error': 'collector offline'}, 503)
+                self._json({'valid': False, 'error': 'collector offline'}, 503)
             return
         
+        if self.path == '/api/nodes/remove_from_device':
+            length = int(self.headers.get('Content-Length', 0))
+            body = self.rfile.read(length)
+            try:
+                resp_data = self._proxy_request('/api/nodes/remove_from_device', method='POST', data=body)
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(resp_data)
+            except URLError as e:
+                self._json({'success': False, 'error': 'collector offline', 'message': 'Коллектор временно недоступен'}, 200)
+            except Exception as e:
+                self._json({'success': False, 'error': str(e)}, 500)
+            return
+        
+        if self.path == '/api/nodes/refresh':
+            length = int(self.headers.get('Content-Length', 0))
+            body = self.rfile.read(length)
+            try:
+                resp_data = self._proxy_request('/api/nodes/refresh', method='POST', data=body)
+                try:
+                    result = json.loads(resp_data)
+                except:
+                    result = {'ok': False, 'success': False, 'error': 'Invalid response', 'message': 'Неверный ответ от коллектора'}
+                self._json(result, 200)
+            except URLError as e:
+                self._json({'ok': False, 'success': False, 'error': 'collector offline', 'message': 'Коллектор временно недоступен'}, 200)
+            except Exception as e:
+                self._json({'ok': False, 'success': False, 'error': str(e), 'message': f'Ошибка: {str(e)}'}, 200)
+            return
+        
+        # Прокси остальных POST запросов
+        proxy_endpoints = ['/api/bot/toggle', '/api/bot/rule/toggle', '/api/bot/rule/target',
+                          '/api/bot/broadcast/toggle', '/api/bot/channels/toggle',
+                          '/api/bot/private/toggle', '/api/bot/reset',
+                          '/send', '/traceroute']
+        
+        for endpoint in proxy_endpoints:
+            if self.path == endpoint:
+                length = int(self.headers.get('Content-Length', 0))
+                body = self.rfile.read(length)
+                try:
+                    resp_data = self._proxy_request(endpoint, method='POST', data=body)
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.end_headers()
+                    self.wfile.write(resp_data)
+                except Exception as e:
+                    self._json({'ok': False, 'error': 'collector offline'}, 503)
+                return
+
+        if self.path.startswith('/api/firmware/upload'):
+            length = int(self.headers.get('Content-Length', 0))
+            body = self.rfile.read(length) if length > 0 else b''
+            try:
+                raw = self._proxy_request(
+                    self.path, method='POST', data=body,
+                    content_type=self.headers.get('Content-Type', 'application/octet-stream'),
+                    timeout=120,
+                )
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(raw)
+            except Exception as e:
+                self._json({'ok': False, 'error': f'collector offline: {e}'}, 503)
+            return
+        if self.path == '/api/lora_config':
+            length = int(self.headers.get('Content-Length', 0))
+            body = self.rfile.read(length) if length > 0 else b''
+            try:
+                resp_data = self._proxy_request(
+                    '/lora_config', method='POST', data=body,
+                    content_type=self.headers.get('Content-Type', 'application/json'),
+                    timeout=30,
+                )
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(resp_data)
+            except HTTPError as e:
+                raw = e.read()
+                self.send_response(e.code)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(raw)
+            except Exception as e:
+                self._json({'ok': False, 'error': f'collector offline: {e}'}, 503)
+            return
+        if self.path == '/api/device_config':
+            length = int(self.headers.get('Content-Length', 0))
+            body = self.rfile.read(length) if length > 0 else b''
+            try:
+                resp_data = self._proxy_request(
+                    '/device_config', method='POST', data=body,
+                    content_type=self.headers.get('Content-Type', 'application/json'),
+                    timeout=30,
+                )
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(resp_data)
+            except HTTPError as e:
+                raw = e.read()
+                self.send_response(e.code)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(raw)
+            except Exception as e:
+                self._json({'ok': False, 'error': f'collector offline: {e}'}, 503)
+            return
+
+        if self.path.startswith('/api/firmware/backup'):
+            return self._proxy_json(self.path, method='POST', timeout=90)
+
+        if (self.path in ('/api/chat_notifications', '/api/nodes/flag')
+                or self.path.startswith('/api/updater/')
+                or self.path.startswith('/api/firmware/')
+                or self.path.startswith('/api/display/')):
+            return self._proxy_json(self.path, method='POST', timeout=30)
+
         self.send_response(404)
         self.end_headers()
 
 if __name__ == '__main__':
-    # Импортируем вебсокет модуль
     import websocket as ws_module
+
+    project_log.install_stdout_capture()
+    project_log.cleanup()
     
-    print("=" * 50)
-    print("🌐 Meshtastic Dashboard with Bot & Private Channels v2.5")
-    print("=" * 50)
+    print("=" * 60)
+    print("🌐 Meshtastic Dashboard with Bot & Private Channels v3.0")
+    print("=" * 60)
     print(f"📡 Коллектор API: {API_URL}")
     print(f"🗄️  Локальная БД: {DB_PATH}")
     print(f"🌍 Дашборд: http://0.0.0.0:{WEB_PORT}")
     print(f"🔌 WebSocket: {WS_URL}")
-    print("=" * 50)
+    print("=" * 60)
     print("📁 Статические файлы из папки: static/")
-    print("   - index.html (главная страница)")
-    print("   - style.css (стили)")
-    print("   - app.js (клиентский код)")
-    print("=" * 50)
-    print("🤖 Управление ботом проксируется на коллектор")
+    print("=" * 60)
+    print(f"🗑️ Массовое удаление: разбивка на части по {DELETE_CHUNK_SIZE} узлов")
     print("📊 Traceroute поддерживает новый формат (to/from/snr)")
-    print("🗑️ Очистка чата синхронизирует состояние бота")
-    print("✅ ИСПРАВЛЕНО: разделены приватные каналы и личные чаты")
-    print("✅ ОПТИМИЗИРОВАНО: отметка прочитанных только при новых сообщениях")
-    print("✅ СИНХРОНИЗАЦИЯ: удаление узлов и очистка чата обновляют bot_state.json")
-    print("=" * 50)
+    print("✅ ИСПРАВЛЕНО: удаление большого количества узлов (HTTP 400 Bad Request)")
+    print("=" * 60)
     
     if not os.path.exists(STATIC_DIR):
         os.makedirs(STATIC_DIR)
         print(f"✅ Создана папка {STATIC_DIR}/")
     
+    ensure_db_tables()
+    
     print(f"\n🚀 Запуск дашборда на http://0.0.0.0:{WEB_PORT}")
-    HTTPServer(('0.0.0.0', WEB_PORT), Handler).serve_forever()
+    ThreadingHTTPServer(('0.0.0.0', WEB_PORT), Handler).serve_forever()

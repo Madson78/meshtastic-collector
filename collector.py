@@ -1,28 +1,18 @@
 #!/usr/bin/env python3
 """
 Meshtastic → SQLite collector + внутренний API для отправки сообщений
-Поддержка traceroute + auto-reconnect + async traceroute + каналы + ПОДДЕРЖКА ПРИВАТНЫХ КАНАЛОВ
-Добавлена поддержка PKI/сертификатов (зеленый/красный/желтый замок)
-Добавлена поддержка сбора статистики LOCAL_STATS_APP
-Добавлен встроенный бот-автоответчик
-Добавлена настройка DEBUG_PACKETS в конфиг для включения/выключения вывода пакетов
-Добавлено логирование исходящих пакетов
-Интегрирован модуль traceroute.py
-Исправлено: автоматическое создание узлов при получении любых пакетов
-Исправлено: отображение сообщений из приватных каналов (channel берется из корня пакета)
-Добавлен расширенный дебаг для просмотра всех полей пакета
-ИСПРАВЛЕНО: отправка в приватные каналы и личные чаты
-ИСПРАВЛЕНО: правильное определение типа получателя в /send
-ИСПРАВЛЕНО: debug_print_outgoing_message показывает правильный номер канала
-ДОБАВЛЕНЫ: API endpoints для управления ботом (broadcast/channels/private)
-ИСПРАВЛЕНО: создание узлов с правильными именами (без !id)
-ИСПРАВЛЕНО: защита от None в get_name и других функциях
-ИСПРАВЛЕНО: SQL синтаксис в upsert_node
-ИСПРАВЛЕНО: автоматическое создание записей в certificates при создании узла
-ДОБАВЛЕНЫ: уведомления о новых узлах и изменениях имён
-ДОБАВЛЕНЫ: настройки сбора статистики (collect_stats, collect_stats_all_roles)
-Запуск: python3 collector72.py
+Версия 3.49 - ИСПРАВЛЕНО: буферизация логов для WebSocket
+- Многострочные сообщения теперь отправляются целиком
+- Убраны лишние переводы строк в логах
 """
+
+import sys
+import os
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+_VENDOR_DIR = os.path.join(BASE_DIR, 'vendor')
+if os.path.isdir(_VENDOR_DIR) and _VENDOR_DIR not in sys.path:
+    sys.path.insert(0, _VENDOR_DIR)
 
 import meshtastic
 import meshtastic.serial_interface
@@ -32,39 +22,64 @@ try:
 except ImportError:
     import pubsub.pub as pub
     print("⚠️ Используется pubsub.pub вместо pubsub")
-from datetime import datetime
-from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-import sqlite3, threading, json, time, os, logging, secrets
+from datetime import datetime, timedelta
+import sqlite3
+import threading
+import json
+import time
+import os
+import re
+import logging
+import secrets
+import signal
+import sys
+import atexit
+import random
+import hashlib
 from urllib.parse import urlparse, parse_qs
 from contextlib import contextmanager
 from functools import wraps
-import signal
-import sys
+from collections import defaultdict
+from typing import Dict, Any, Optional, List, Tuple
 
 # Импорт модулей
 import websocket as ws_module
+import message_queue
+import project_log
 import bot
 import traceroute as trace_module
+import api
+import node_utils
+import ack_nak
+import app_config
+import display_mirror
+from db_integrity import check_db_integrity
 
 # Подавляем шумные ошибки парсинга при старте
 logging.getLogger("meshtastic").setLevel(logging.CRITICAL)
 
 # ─── Константы ────────────────────────────────────────────────────────────────
 START_TIME = time.time()
-VERSION = "3.28"
+VERSION = "3.49"
+BROADCAST_NUM = 0xFFFFFFFF
+MAX_CHANNEL_INDEX = 7
+MAX_MESSAGE_LENGTH = 200
+MAX_BOT_MESSAGE_LENGTH = 190
 
 # Глобальная переменная для контроля вывода пакетов
-DEBUG_PACKETS = False  # По умолчанию отключено
-DEBUG_OUTGOING = False  # Логирование исходящих пакетов
-COLLECT_STATS = True  # Сбор статистики
-COLLECT_STATS_ALL_ROLES = True  # Сбор статистики для всех ролей (иначе только роутеры)
+DEBUG_PACKETS = False
+DEBUG_OUTGOING = False
+DEBUG_CHANNELS = False
+COLLECT_STATS = True
+COLLECT_STATS_ALL_ROLES = True
 
-# API ключ для аутентификации (генерируется при первом запуске)
-API_KEY_FILE = ".api_key"
+# API ключ для аутентификации
+API_KEY_FILE = os.path.join(BASE_DIR, ".api_key")
 API_KEY = None
 
 # Глобальные флаги и переменные
 running = True
+shutdown_event = threading.Event()
 db = None
 db_lock = threading.RLock()
 iface_ref = [None]
@@ -72,9 +87,246 @@ interface_ready = threading.Event()
 current_interface = None
 interface_lock = threading.Lock()
 channels_loaded = threading.Event()
+registered_threads = []
+
+# Настройки reconnect с exponential backoff
+INITIAL_RECONNECT_DELAY = 5
+MAX_RECONNECT_DELAY = 60
+RECONNECT_BACKOFF_MULTIPLIER = 2
+
+# ─── Логирование в WebSocket ───────────────────────────────────────────────────
+
+_LEADING_ISO_TS = re.compile(
+    r'^\[(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})\]\s*'
+)
+
+
+def humanize_log_timestamp(line: str) -> str:
+    """Меняет ведущий «[2026-12-13T12:10:19]» на «[12.10.19 13.12.2026]»."""
+    match = _LEADING_ISO_TS.match(line)
+    if not match:
+        return line
+    year, month, day, hour, minute, second = match.groups()
+    return f'[{hour}.{minute}.{second} {day}.{month}.{year}] ' + line[match.end():]
+
+
+class WebSocketLogger:
+    """Класс для перехвата stdout и отправки в WebSocket с буферизацией"""
+    _instance = None
+    _original_stdout = None
+    _ws_module = None
+    _enabled = False
+    _buffer = ""  # Буфер для накопления строки
+    _write_lock = threading.Lock()
+    
+    def __new__(cls):
+        if cls._instance is None:
+            cls._instance = super().__new__(cls)
+            cls._original_stdout = sys.stdout
+        return cls._instance
+    
+    @classmethod
+    def init(cls, ws_module):
+        cls._ws_module = ws_module
+        cls._enabled = True
+        sys.stdout = cls._instance
+    
+    @classmethod
+    def restore(cls):
+        if cls._original_stdout:
+            sys.stdout = cls._original_stdout
+        cls._enabled = False
+    
+    def write(self, text):
+        with self._write_lock:
+            self._write_locked(text)
+
+    def _write_locked(self, text):
+        # Отправляем в оригинальный stdout (терминал)
+        if self._original_stdout:
+            self._original_stdout.write(text)
+            self._original_stdout.flush()
+        
+        # Накопление строки (ждём \n)
+        if text:
+            self._buffer += text
+            if text.endswith('\n'):
+                msg = self._buffer.rstrip('\n')
+                self._buffer = ""
+                msg = humanize_log_timestamp(msg)
+                
+                # Пишем в локальный файл проекта (ротация 7 дней)
+                project_log.append(msg)
+                
+                # Отправляем в WebSocket
+                if self._enabled and self._ws_module and msg.strip():
+                    # Пропускаем слишком частые сообщения
+                    if msg.strip() == '.':
+                        return
+                    # Пропускаем пустые строки
+                    if len(msg.strip()) < 2:
+                        return
+                    try:
+                        self._ws_module.notify_log({
+                            'level': 'INFO',
+                            'message': msg,
+                            'timestamp': datetime.now().isoformat(timespec='seconds')
+                        })
+                    except Exception:
+                        pass
+    
+    def flush(self):
+        if self._original_stdout:
+            self._original_stdout.flush()
+
+
+# Глобальный экземпляр
+ws_logger = WebSocketLogger()
+
+# ─── Rate Limiting ────────────────────────────────────────────────────────────
+class RateLimiter:
+    """Ограничитель частоты запросов"""
+    
+    def __init__(self, max_requests=100, window_seconds=60):
+        self.max_requests = max_requests
+        self.window_seconds = window_seconds
+        self.requests = defaultdict(list)
+    
+    def is_allowed(self, client_ip):
+        now = datetime.now().timestamp()
+        window_start = now - self.window_seconds
+        
+        self.requests[client_ip] = [
+            req_time for req_time in self.requests[client_ip]
+            if req_time > window_start
+        ]
+        
+        if len(self.requests[client_ip]) >= self.max_requests:
+            return False
+        
+        self.requests[client_ip].append(now)
+        return True
+
+
+rate_limiter = RateLimiter(max_requests=200, window_seconds=60)
+
+
+# ─── Graceful Shutdown ────────────────────────────────────────────────────────
+class GracefulShutdown:
+    """Управление graceful shutdown компонентов"""
+    
+    def __init__(self):
+        self.running = True
+        self.shutdown_event = threading.Event()
+        self.threads = []
+        self._cleaned = False
+        self._cleanup_lock = threading.Lock()
+        self._setup_handlers()
+    
+    def _setup_handlers(self):
+        """Настройка обработчиков сигналов"""
+        signal.signal(signal.SIGINT, self._signal_handler)
+        signal.signal(signal.SIGTERM, self._signal_handler)
+        atexit.register(self._cleanup)
+    
+    def _signal_handler(self, sig, frame):
+        """Обработчик сигналов завершения"""
+        print(f"\n⏹ Получен сигнал {sig}, завершение...")
+        self.running = False
+        self.shutdown_event.set()
+        global running
+        running = False
+        
+        try:
+            bot.stop_bot()
+        except:
+            pass
+        
+        try:
+            ack_nak.stop_pending_cleaner()
+        except:
+            pass
+    
+    def _cleanup(self):
+        """Очистка ресурсов при завершении"""
+        with self._cleanup_lock:
+            if self._cleaned:
+                return
+            self._cleaned = True
+        print("\n🧹 Очистка ресурсов...")
+        
+        # Восстанавливаем stdout
+        try:
+            ws_logger.restore()
+            print("📝 Логирование в WebSocket отключено")
+        except Exception as e:
+            print(f"⚠️ Ошибка восстановления stdout: {e}")
+        
+        try:
+            ack_nak.clear_all_pending()
+            print("✅ Pending ACK очищены")
+        except Exception as e:
+            print(f"⚠️ Ошибка очистки pending ACK: {e}")
+        
+        try:
+            ws_module.stop()
+            print("✅ WebSocket остановлен")
+        except Exception as e:
+            print(f"⚠️ Ошибка остановки WebSocket: {e}")
+        
+        time.sleep(0.5)
+        
+        try:
+            api.stop_api()
+            print("✅ API сервер остановлен")
+        except Exception as e:
+            print(f"⚠️ Ошибка остановки API: {e}")
+        
+        try:
+            close_interface_safe()
+            print("✅ Интерфейс Meshtastic закрыт")
+        except Exception as e:
+            print(f"⚠️ Ошибка закрытия интерфейса: {e}")
+        
+        try:
+            state = bot.load_bot_state()
+            bot.save_bot_state(state)
+            print("✅ Состояние бота сохранено")
+        except Exception as e:
+            print(f"⚠️ Ошибка сохранения состояния бота: {e}")
+        
+        global db
+        if db:
+            try:
+                db.commit()
+                db.close()
+                print("✅ База данных закрыта корректно")
+            except Exception as e:
+                print(f"⚠️ Ошибка закрытия БД: {e}")
+                try:
+                    db.rollback()
+                    db.close()
+                except:
+                    pass
+        
+        print("⏳ Ожидание завершения потоков...")
+        for thread in self.threads:
+            if thread and thread.is_alive():
+                thread.join(timeout=2)
+                if thread.is_alive():
+                    print(f"⚠️ Поток {thread.name} не завершился")
+        
+        print("✅ Graceful shutdown завершен")
+    
+    def register_thread(self, thread):
+        if thread and thread not in self.threads:
+            self.threads.append(thread)
+
+
+graceful = GracefulShutdown()
+
 
 def load_or_generate_api_key():
-    """Загружает или генерирует API ключ для аутентификации"""
     global API_KEY
     try:
         if os.path.exists(API_KEY_FILE):
@@ -92,27 +344,9 @@ def load_or_generate_api_key():
         print(f"⚠️ Ошибка с API ключом: {e}")
         API_KEY = None
 
-def require_auth(func):
-    """Декоратор для проверки аутентификации API"""
-    @wraps(func)
-    def wrapper(self, *args, **kwargs):
-        if API_KEY is None or not ENABLE_AUTH:
-            return func(self, *args, **kwargs)
-        
-        auth_header = self.headers.get('Authorization', '')
-        if not auth_header.startswith('Bearer ') or auth_header[7:] != API_KEY:
-            self.send_response(401)
-            self.send_header('Content-Type', 'application/json')
-            self.send_header('WWW-Authenticate', 'Bearer')
-            self.end_headers()
-            self.wfile.write(json.dumps({'error': 'Unauthorized'}).encode())
-            return
-        return func(self, *args, **kwargs)
-    return wrapper
 
 # ─── Загрузка конфигурации ─────────────────────────────────────────────────────
-
-CONFIG_FILE = "collector.conf"
+CONFIG_FILE = os.path.join(BASE_DIR, "collector.conf")
 
 DEFAULT_CONFIG = {
     'mode': 'usb',
@@ -120,6 +354,7 @@ DEFAULT_CONFIG = {
     'tcp_host': '192.168.88.27',
     'tcp_port': '4403',
     'db_name': 'mesh_data.db',
+    'db_path': 'mesh_data.db',
     'api_port': '8765',
     'websocket_port': '8766',
     'enable_auth': 'false',
@@ -127,13 +362,16 @@ DEFAULT_CONFIG = {
     'cleanup_interval_hours': '24',
     'debug_packets': 'false',
     'debug_outgoing': 'false',
+    'debug_channels': 'false',
     'collect_stats': 'true',
-    'collect_stats_all_roles': 'true'
+    'collect_stats_all_roles': 'true',
+    'ack_timeout_seconds': '30',
+    'max_pending_lifetime': '120',
+    'max_total_pending': '500'
 }
 
 def load_config():
-    """Загружает конфигурацию из файла в текущей директории"""
-    global DEBUG_PACKETS, DEBUG_OUTGOING, COLLECT_STATS, COLLECT_STATS_ALL_ROLES
+    global DEBUG_PACKETS, DEBUG_OUTGOING, DEBUG_CHANNELS, COLLECT_STATS, COLLECT_STATS_ALL_ROLES
     config = DEFAULT_CONFIG.copy()
     
     if not os.path.exists(CONFIG_FILE):
@@ -141,55 +379,28 @@ def load_config():
         print("   Создаю файл с настройками по умолчанию...")
         
         example_config = """# Meshtastic Collector Configuration File
-# 
-# Режимы подключения:
-#   mode = usb    - подключение через USB (COM-порт)
-#   mode = tcp    - подключение через TCP/IP (сеть)
-#
-# Для USB режима:
-#   port = /dev/ttyACM0    - путь к USB устройству (Linux)
-#   port = COM3            - путь к COM порту (Windows)
-#
-# Для TCP режима:
-#   host = 192.168.88.27   - IP адрес Meshtastic устройства
-#   tcp_port = 4403        - TCP порт (обычно 4403)
-
 mode = tcp
 host = 192.168.88.27
 tcp_port = 4403
-
-# mode = usb
-# port = /dev/ttyACM0
-
-# Порт для API
+# Путь к БД: абсолютный или относительно каталога проекта
+db_path = mesh_data.db
 api_port = 8765
-
-# Порт для WebSocket
 websocket_port = 8766
-
-# Аутентификация API (true/false)
 enable_auth = false
-
-# Автоматическая очистка старых данных (дней)
 max_messages_age_days = 60
 cleanup_interval_hours = 48
-
-# Отладка входящих пакетов (true/false) - вывод всех входящих пакетов в консоль
 debug_packets = false
-
-# Отладка исходящих пакетов (true/false) - вывод всех исходящих сообщений в консоль
 debug_outgoing = false
-
-# Сбор статистики (телеметрия, позиции, статистика сети)
+debug_channels = false
 collect_stats = true
-
-# Сбор статистики для всех ролей (true - все узлы, false - только роутеры)
 collect_stats_all_roles = true
+ack_timeout_seconds = 30
+max_pending_lifetime = 120
+max_total_pending = 500
 """
         with open(CONFIG_FILE, 'w') as f:
             f.write(example_config)
         print(f"✅ Создан файл: {CONFIG_FILE}")
-        print("   Отредактируйте его при необходимости и перезапустите коллектор")
     else:
         try:
             with open(CONFIG_FILE, 'r') as f:
@@ -212,6 +423,8 @@ collect_stats_all_roles = true
                             config['tcp_host'] = value
                         elif key == 'tcp_port':
                             config['tcp_port'] = value
+                        elif key in ('db_path', 'db_name'):
+                            config['db_path'] = value
                         elif key == 'api_port':
                             config['api_port'] = value
                         elif key == 'websocket_port':
@@ -228,21 +441,31 @@ collect_stats_all_roles = true
                         elif key == 'debug_outgoing':
                             config['debug_outgoing'] = value.lower() == 'true'
                             DEBUG_OUTGOING = config['debug_outgoing']
+                        elif key == 'debug_channels':
+                            config['debug_channels'] = value.lower() == 'true'
+                            DEBUG_CHANNELS = config['debug_channels']
                         elif key == 'collect_stats':
                             config['collect_stats'] = value.lower() == 'true'
                         elif key == 'collect_stats_all_roles':
                             config['collect_stats_all_roles'] = value.lower() == 'true'
+                        elif key == 'ack_timeout_seconds':
+                            config['ack_timeout_seconds'] = int(value)
+                        elif key == 'max_pending_lifetime':
+                            config['max_pending_lifetime'] = int(value)
+                        elif key == 'max_total_pending':
+                            config['max_total_pending'] = int(value)
             print(f"✅ Загружена конфигурация из: {CONFIG_FILE}")
         except Exception as e:
             print(f"❌ Ошибка загрузки конфигурации: {e}")
-            print("   Использую настройки по умолчанию")
     
     DEBUG_PACKETS = config.get('debug_packets', False)
     DEBUG_OUTGOING = config.get('debug_outgoing', False)
+    DEBUG_CHANNELS = config.get('debug_channels', False)
     COLLECT_STATS = config.get('collect_stats', True)
     COLLECT_STATS_ALL_ROLES = config.get('collect_stats_all_roles', True)
     
     return config
+
 
 config = load_config()
 
@@ -250,12 +473,19 @@ MODE = config['mode']
 USB_PORT = config['usb_port']
 TCP_HOST = config['tcp_host']
 TCP_PORT = int(config['tcp_port'])
-DB_NAME = config['db_name']
+DB_NAME = app_config.resolve_path(config.get('db_path') or config.get('db_name'))
+_db_dir = os.path.dirname(DB_NAME)
+if _db_dir:
+    os.makedirs(_db_dir, exist_ok=True)
 API_PORT = int(config['api_port'])
 WEBSOCKET_PORT = int(config.get('websocket_port', 8766))
 ENABLE_AUTH = config.get('enable_auth', False)
 MAX_MESSAGES_AGE_DAYS = int(config.get('max_messages_age_days', 30))
 CLEANUP_INTERVAL_HOURS = int(config.get('cleanup_interval_hours', 24))
+
+ACK_TIMEOUT_SECONDS = int(config.get('ack_timeout_seconds', 30))
+MAX_PENDING_LIFETIME = int(config.get('max_pending_lifetime', 120))
+MAX_TOTAL_PENDING = int(config.get('max_total_pending', 500))
 
 if ENABLE_AUTH:
     load_or_generate_api_key()
@@ -277,47 +507,204 @@ print(f"Аутентификация API: {'Включена' if ENABLE_AUTH els
 print(f"Очистка старых сообщений: {MAX_MESSAGES_AGE_DAYS} дней")
 print(f"Отладка входящих пакетов: {'Включена' if DEBUG_PACKETS else 'Выключена'}")
 print(f"Отладка исходящих пакетов: {'Включена' if DEBUG_OUTGOING else 'Выключена'}")
+print(f"Отладка каналов: {'Включена' if DEBUG_CHANNELS else 'Выключена'}")
 print(f"Сбор статистики: {'Включен' if COLLECT_STATS else 'Выключен'}")
-print(f"Сбор статистики для всех ролей: {'Включен' if COLLECT_STATS_ALL_ROLES else 'Выключен (только роутеры)'}")
+print(f"Сбор статистики для всех ролей: {'Включен' if COLLECT_STATS_ALL_ROLES else 'Выключен'}")
+print(f"Таймаут ACK: {ACK_TIMEOUT_SECONDS} секунд")
+print(f"Макс. время жизни pending: {MAX_PENDING_LIFETIME} секунд")
+print(f"Макс. количество pending: {MAX_TOTAL_PENDING}")
+print(f"Логика изменений имён: первое получение реального имени не считается изменением")
 print(f"{'='*50}\n")
 
+
 # ─── БД с улучшенной блокировкой ─────────────────────────────────────────────
+_db_local = threading.local()
+
 
 @contextmanager
 def get_db():
-    """Контекстный менеджер для работы с БД с автоматической блокировкой"""
     with db_lock:
-        if db is None:
+        conn = db
+        if conn is None:
             raise Exception("Database not initialized")
-        cursor = db.cursor()
+        depth = getattr(_db_local, 'depth', 0)
+        _db_local.depth = depth + 1
+        cursor = conn.cursor()
         try:
             yield cursor
-            db.commit()
+            if depth == 0:
+                conn.commit()
         except Exception:
-            db.rollback()
+            if depth == 0:
+                conn.rollback()
             raise
         finally:
             cursor.close()
+            _db_local.depth = depth
 
-def get_actual_hops(packet):
-    """Рассчитывает фактическое количество хопов, которые прошло сообщение."""
-    packet_copy = packet.copy() if isinstance(packet, dict) else packet
+
+class LockedCursor:
+    """Курсор, сериализующий обращения к общему соединению."""
+
+    def __init__(self, cursor, lock):
+        self._cursor = cursor
+        self._lock = lock
+
+    def execute(self, *args, **kwargs):
+        with self._lock:
+            return self._cursor.execute(*args, **kwargs)
+
+    def executemany(self, *args, **kwargs):
+        with self._lock:
+            return self._cursor.executemany(*args, **kwargs)
+
+    def fetchone(self):
+        with self._lock:
+            return self._cursor.fetchone()
+
+    def fetchall(self):
+        with self._lock:
+            return self._cursor.fetchall()
+
+    def __iter__(self):
+        with self._lock:
+            return iter(self._cursor.fetchall())
+
+    def __getattr__(self, name):
+        return getattr(self._cursor, name)
+
+
+class LockedConnection:
+    """Обёртка соединения для потоков API (ThreadingHTTPServer)."""
+
+    def __init__(self, conn, lock):
+        self._conn = conn
+        self._lock = lock
+
+    def execute(self, *args, **kwargs):
+        with self._lock:
+            return LockedCursor(self._conn.execute(*args, **kwargs), self._lock)
+
+    def cursor(self):
+        with self._lock:
+            return LockedCursor(self._conn.cursor(), self._lock)
+
+    def commit(self):
+        with self._lock:
+            return self._conn.commit()
+
+    def rollback(self):
+        with self._lock:
+            return self._conn.rollback()
+
+    def close(self):
+        with self._lock:
+            return self._conn.close()
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+_locked_connection = None
+
+
+def get_db_connection():
+    global _locked_connection
+    if db is None:
+        return None
+    if _locked_connection is None or _locked_connection._conn is not db:
+        _locked_connection = LockedConnection(db, db_lock)
+    return _locked_connection
+
+
+# ─── Вспомогательные функции ─────────────────────────────────────────────────
+def now() -> str:
+    return datetime.now().isoformat(timespec='seconds')
+
+
+def last_heard_to_iso(value) -> Optional[str]:
+    """
+    Переводит lastHeard из NodeDB устройства (epoch-секунды) в формат last_seen.
+
+    Это единственный надёжный признак реальной активности узла: он живёт на
+    устройстве и не сбрасывается при перезапуске коллектора.
+    """
+    value = normalize_last_heard(value)
+    if value is None:
+        return None
+    try:
+        return datetime.fromtimestamp(value).isoformat(timespec='seconds')
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
+def normalize_last_heard(value) -> Optional[int]:
+    """Приводит lastHeard к epoch-секундам или возвращает None."""
+    if value is None or value == '':
+        return None
+    try:
+        value = int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if value <= 0:
+        return None
+    if value > 1_000_000_000_000:
+        value //= 1000
+    return value
+
+
+def seen_from_heard(current_seen, heard_iso):
+    """last_seen = максимум из уже сохранённого времени и lastHeard устройства."""
+    values = [str(v) for v in (current_seen, heard_iso) if v]
+    return max(values) if values else None
+
+
+def time_ago(delta_secs: int) -> str:
+    if delta_secs <= 0:
+        return "только что"
     
-    hop_start = packet_copy.get('hopStart', 0)
-    hop_limit = packet_copy.get('hopLimit', 0)
-    to_id = packet_copy.get('toId', '')
-    is_broadcast = to_id in ('broadcast', '^all', '') or to_id is None
+    intervals = (
+        ("год", 31536000), ("месяц", 2592000), ("день", 86400),
+        ("час", 3600), ("мин", 60), ("сек", 1),
+    )
     
-    rx_hop_limit = packet_copy.get('rxHopLimit', None)
+    for name, duration in intervals:
+        if delta_secs < duration:
+            continue
+        count = delta_secs // duration
+        return f"{count} {name} назад"
     
-    if rx_hop_limit is not None:
-        hops = hop_start - rx_hop_limit
-        if hops >= 0:
-            return hops
-    elif hop_start > 0 and hop_limit >= 0:
+    return "только что"
+
+
+def get_hops_text(hops: int) -> str:
+    if hops == 0:
+        return "прямое"
+    elif hops == 1:
+        return "1 хоп"
+    elif hops >= 2 and hops <= 4:
+        return f"{hops} хопа"
+    else:
+        return f"{hops} хопов"
+
+
+def get_actual_hops(packet: Dict[str, Any]) -> int:
+    hop_start = packet.get('hopStart') or 0
+    hop_limit = packet.get('hopLimit') or 0
+    rx_hop_limit = packet.get('rxHopLimit')
+    
+    if hop_start > 0 and hop_limit > 0:
         hops = hop_start - hop_limit
         if hops >= 0:
             return hops
+    
+    if rx_hop_limit is not None and hop_start > 0:
+        hops = hop_start - rx_hop_limit
+        if hops >= 0:
+            return hops
+    
+    to_id = packet.get('toId', '')
+    is_broadcast = to_id in ('broadcast', '^all', '') or to_id is None
     
     if is_broadcast and hop_start > 0:
         if hop_start <= 3:
@@ -329,9 +716,64 @@ def get_actual_hops(packet):
     
     return 0
 
+
+def validate_channel_index(channel: int) -> bool:
+    return 0 <= channel <= MAX_CHANNEL_INDEX
+
+
+def format_psk(psk_bytes: bytes) -> str:
+    """Форматирует PSK в короткий хеш для отображения"""
+    if not psk_bytes or len(psk_bytes) == 0:
+        return "none"
+    
+    none_psk = b'\x00' * 32
+    if psk_bytes == none_psk:
+        return "none"
+    
+    hash_bytes = hashlib.sha256(psk_bytes).digest()
+    return hash_bytes.hex()[:8]
+
+
+def format_psk_for_display(psk_preview: str, has_psk: bool) -> str:
+    """Форматирует PSK для отображения в UI"""
+    if not has_psk:
+        return "🔓 Открытый"
+    if psk_preview:
+        return f"🔒 {psk_preview}"
+    return "🔒 Зашифрованный"
+
+
+def validate_node_name(name: str, max_length: int = 4, is_short: bool = True) -> Optional[str]:
+    if not name:
+        return None
+    
+    name = name.strip()
+    if not name:
+        return None
+    
+    invalid_chars = '<>:"/\\|?*'
+    for char in invalid_chars:
+        if char in name:
+            name = name.replace(char, '')
+    
+    if len(name) > max_length and is_short:
+        name = name[:max_length]
+    return name if name else None
+
+
 def init_db():
-    """Инициализация базы данных со всеми индексами"""
     global db
+
+    db_ok, db_detail = check_db_integrity(DB_NAME)
+    if not db_ok:
+        print("=" * 70, file=sys.stderr)
+        print("❌ БАЗА ДАННЫХ ПОВРЕЖДЕНА — коллектор не запущен", file=sys.stderr)
+        print(f"БД: {DB_NAME}", file=sys.stderr)
+        print(f"Результат проверки: {db_detail}", file=sys.stderr)
+        print("Сделайте бэкап mesh_data.db* и восстановите БД через sqlite3 .recover.", file=sys.stderr)
+        print("=" * 70, file=sys.stderr)
+        raise SystemExit(1)
+
     db = sqlite3.connect(DB_NAME, check_same_thread=False, timeout=20.0)
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA synchronous=NORMAL")
@@ -339,17 +781,142 @@ def init_db():
     cursor = db.cursor()
     try:
         cursor.execute("""CREATE TABLE IF NOT EXISTS nodes (
-            node_id TEXT PRIMARY KEY, long_name TEXT, short_name TEXT,
-            hw_model TEXT, role TEXT, mac_addr TEXT, first_seen TEXT, last_seen TEXT,
-            firmware_version TEXT, public_key TEXT)""")
+            node_id TEXT PRIMARY KEY, 
+            long_name TEXT, 
+            short_name TEXT,
+            hw_model TEXT, 
+            role TEXT, 
+            mac_addr TEXT, 
+            first_seen TEXT, 
+            last_seen TEXT,
+            last_heard INTEGER DEFAULT NULL,
+            firmware_version TEXT, 
+            public_key TEXT,
+            latitude REAL DEFAULT NULL,
+            longitude REAL DEFAULT NULL,
+            altitude INTEGER DEFAULT NULL,
+            battery_level INTEGER DEFAULT NULL,
+            voltage REAL DEFAULT NULL,
+            channel_utilization REAL DEFAULT NULL,
+            air_util_tx REAL DEFAULT NULL,
+            uptime_seconds INTEGER DEFAULT NULL,
+            temperature REAL DEFAULT NULL,
+            humidity REAL DEFAULT NULL,
+            pressure REAL DEFAULT NULL,
+            snr REAL DEFAULT NULL,
+            hops_away INTEGER DEFAULT NULL,
+            has_hops_away INTEGER DEFAULT 0
+        )""")
+        
+        try:
+            cursor.execute("ALTER TABLE nodes ADD COLUMN temp_name INTEGER DEFAULT 0")
+        except Exception:
+            pass
+        
+        try:
+            cursor.execute("ALTER TABLE nodes ADD COLUMN favorite INTEGER DEFAULT 0")
+        except Exception:
+            pass
+        
+        try:
+            cursor.execute("ALTER TABLE nodes ADD COLUMN ignored INTEGER DEFAULT 0")
+        except Exception:
+            pass
+        
+        # Реальное время последнего приёма ноды (lastHeard из NodeDB устройства).
+        # В отличие от last_seen оно не перезаписывается при перезапуске коллектора.
+        try:
+            cursor.execute("ALTER TABLE nodes ADD COLUMN last_heard INTEGER DEFAULT NULL")
+        except Exception:
+            pass
+        
+        # Для существующей БД восстанавливаем последнее время из rxTime пакетов —
+        # otherwise «последний раз» останется временем перезапуска коллектора.
+        try:
+            cursor.execute("""
+                UPDATE nodes SET last_heard = (
+                    SELECT MAX(CAST(json_extract(p.raw, '$.rxTime') AS INTEGER))
+                    FROM packets p
+                    WHERE p.from_id = nodes.node_id
+                      AND json_extract(p.raw, '$.rxTime') IS NOT NULL
+                )
+                WHERE last_heard IS NULL AND EXISTS (
+                    SELECT 1 FROM packets p
+                    WHERE p.from_id = nodes.node_id
+                      AND json_extract(p.raw, '$.rxTime') IS NOT NULL
+                )
+            """)
+        except Exception:
+            pass
         
         cursor.execute("""CREATE TABLE IF NOT EXISTS packets (
             id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, from_id TEXT, to_id TEXT,
-            portnum TEXT, hops_away INTEGER, snr REAL, rssi INTEGER, raw TEXT)""")
+            portnum TEXT, hops_away INTEGER, snr REAL, rssi INTEGER, raw TEXT,
+            signature TEXT, ack_proof TEXT, pki_encrypted INTEGER DEFAULT 0)""")
+
+        # 2.8: XEdDSA-подпись пакета, ack_proof в ACK/NAK и признак PKI-шифрования.
+        for column, ddl in (
+            ('signature', "ALTER TABLE packets ADD COLUMN signature TEXT"),
+            ('ack_proof', "ALTER TABLE packets ADD COLUMN ack_proof TEXT"),
+            ('pki_encrypted', "ALTER TABLE packets ADD COLUMN pki_encrypted INTEGER DEFAULT 0"),
+        ):
+            try:
+                cursor.execute(ddl)
+            except Exception:
+                pass
+
+        # Версия прошивки не входит в NodeInfo, поэтому историческое значение
+        # 0.0.0 означало «неизвестно», а не «старая прошивка». Нормализуем его,
+        # чтобы PKI-статус не помечал все узлы как old_firmware.
+        try:
+            cursor.execute(
+                "UPDATE nodes SET firmware_version = NULL "
+                "WHERE firmware_version IN ('', '0.0.0')"
+            )
+            cursor.execute("""
+                UPDATE certificates
+                SET status = CASE
+                        WHEN public_key IS NOT NULL AND public_key != '' THEN 'verified'
+                        ELSE 'none'
+                    END,
+                    valid = CASE
+                        WHEN public_key IS NOT NULL AND public_key != '' THEN 1
+                        ELSE 0
+                    END
+                WHERE status = 'old_firmware'
+                  AND EXISTS (
+                      SELECT 1 FROM nodes
+                      WHERE nodes.node_id = certificates.node_id
+                        AND nodes.firmware_version IS NULL
+                  )
+            """)
+        except Exception:
+            pass
+        
+        # Если время «последнего раза» было перезаписано перезапуском коллектора,
+        # возвращаем его к реальному lastHeard, чтобы все потребители last_seen
+        # (фильтры, статистика, API) видели одно и то же время.
+        try:
+            cursor.execute("""
+                UPDATE nodes
+                SET last_seen = strftime('%Y-%m-%dT%H:%M:%S', last_heard, 'unixepoch', 'localtime')
+                WHERE last_heard IS NOT NULL AND last_seen IS NOT NULL
+                  AND strftime('%Y-%m-%dT%H:%M:%S', last_heard, 'unixepoch', 'localtime') < last_seen
+            """)
+        except Exception:
+            pass
         
         cursor.execute("""CREATE TABLE IF NOT EXISTS messages (
             id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, from_id TEXT, to_id TEXT,
-            text TEXT, outgoing INTEGER DEFAULT 0, hops_away INTEGER DEFAULT 0, channel INTEGER DEFAULT 0)""")
+            text TEXT, outgoing INTEGER DEFAULT 0, hops_away INTEGER DEFAULT 0, 
+            channel INTEGER DEFAULT 0, packet_id INTEGER DEFAULT 0,
+            delivery_status TEXT DEFAULT 'SENT', error_reason TEXT DEFAULT NULL,
+            reply_id INTEGER DEFAULT NULL)""")
+
+        try:
+            cursor.execute("ALTER TABLE messages ADD COLUMN reply_id INTEGER DEFAULT NULL")
+        except Exception:
+            pass
         
         cursor.execute("""CREATE TABLE IF NOT EXISTS positions (
             id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, node_id TEXT,
@@ -358,7 +925,9 @@ def init_db():
         cursor.execute("""CREATE TABLE IF NOT EXISTS telemetry (
             id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, node_id TEXT,
             battery_level INTEGER, voltage REAL, channel_util REAL,
-            air_util_tx REAL, uptime_secs INTEGER)""")
+            air_util_tx REAL, uptime_secs INTEGER,
+            temperature REAL, humidity REAL, pressure REAL,
+            snr REAL, rssi INTEGER, hop_start INTEGER, hop_limit INTEGER)""")
         
         cursor.execute("""CREATE TABLE IF NOT EXISTS traceroutes (
             id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, from_id TEXT, to_id TEXT,
@@ -366,126 +935,148 @@ def init_db():
         
         cursor.execute("""CREATE TABLE IF NOT EXISTS last_read (
             node_id TEXT PRIMARY KEY,
-            last_read_time TEXT
-        )""")
+            last_read_time TEXT)""")
+        
+        cursor.execute("""CREATE TABLE IF NOT EXISTS chat_notifications (
+            chat_id TEXT PRIMARY KEY,
+            enabled INTEGER DEFAULT 1)""")
         
         cursor.execute("""CREATE TABLE IF NOT EXISTS channels (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            ts TEXT,
-            channel_index INTEGER,
-            name TEXT,
-            role TEXT,
-            has_psk INTEGER,
-            psk_preview TEXT,
-            uplink_enabled INTEGER,
-            downlink_enabled INTEGER
-        )""")
+            ts TEXT, channel_index INTEGER, name TEXT, role TEXT,
+            has_psk INTEGER, psk_preview TEXT,
+            uplink_enabled INTEGER, downlink_enabled INTEGER)""")
+        
+        try:
+            cursor.execute("ALTER TABLE channels ADD COLUMN psk_hash TEXT DEFAULT NULL")
+        except Exception:
+            pass
         
         cursor.execute("""CREATE TABLE IF NOT EXISTS certificates (
             node_id TEXT PRIMARY KEY,
-            valid INTEGER DEFAULT 0,
-            status TEXT DEFAULT 'none',
-            public_key TEXT,
-            first_seen TEXT,
-            last_seen TEXT,
-            key_changed INTEGER DEFAULT 0,
-            signer TEXT
-        )""")
+            valid INTEGER DEFAULT 0, status TEXT DEFAULT 'none',
+            public_key TEXT, first_seen TEXT, last_seen TEXT,
+            key_changed INTEGER DEFAULT 0, signer TEXT)""")
         
         cursor.execute("""CREATE TABLE IF NOT EXISTS network_stats (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            ts TEXT,
-            node_id TEXT,
-            num_online_nodes INTEGER,
-            num_total_nodes INTEGER,
-            num_packets_tx INTEGER,
-            num_packets_rx INTEGER,
-            num_packets_rx_bad INTEGER,
-            num_tx_relay INTEGER,
-            FOREIGN KEY (node_id) REFERENCES nodes(node_id)
-        )""")
+            ts TEXT, node_id TEXT,
+            num_online_nodes INTEGER, num_total_nodes INTEGER,
+            num_packets_tx INTEGER, num_packets_rx INTEGER,
+            num_packets_rx_bad INTEGER, num_tx_relay INTEGER)""")
         
-        for table, column in [('messages', 'outgoing'), ('messages', 'hops_away'), 
-                               ('messages', 'channel'), ('traceroutes', 'success'),
-                               ('nodes', 'firmware_version'), ('nodes', 'public_key')]:
-            try:
-                cursor.execute(f"ALTER TABLE {table} ADD COLUMN {column} DEFAULT ''")
-            except Exception:
-                pass
+        cursor.execute("""CREATE TABLE IF NOT EXISTS node_name_changes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            node_id TEXT NOT NULL, old_name TEXT, new_name TEXT, change_time TEXT)""")
         
+        cursor.execute("""CREATE TABLE IF NOT EXISTS message_acks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            packet_id INTEGER NOT NULL, node_id TEXT, channel_id TEXT,
+            status TEXT NOT NULL, error_reason TEXT,
+            sent_at TEXT NOT NULL, acked_at TEXT)""")
+        
+        # Индексы
         indexes = [
             "CREATE INDEX IF NOT EXISTS idx_packets_ts ON packets(ts)",
             "CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(ts)",
             "CREATE INDEX IF NOT EXISTS idx_messages_channel_ts ON messages(channel, ts DESC)",
             "CREATE INDEX IF NOT EXISTS idx_messages_from_to ON messages(from_id, to_id)",
+            "CREATE INDEX IF NOT EXISTS idx_messages_from_time ON messages(from_id, ts DESC)",
             "CREATE INDEX IF NOT EXISTS idx_positions_node ON positions(node_id)",
-            "CREATE INDEX IF NOT EXISTS idx_traceroutes_ts ON traceroutes(ts)",
-            "CREATE INDEX IF NOT EXISTS idx_traceroutes_nodes ON traceroutes(from_id, to_id, ts DESC)",
-            "CREATE INDEX IF NOT EXISTS idx_messages_channel ON messages(channel)",
+            "CREATE INDEX IF NOT EXISTS idx_traceroutes_ts ON traceroutes(ts DESC)",
             "CREATE INDEX IF NOT EXISTS idx_nodes_last_seen ON nodes(last_seen DESC)",
-            "CREATE INDEX IF NOT EXISTS idx_network_stats_ts ON network_stats(ts)",
-            "CREATE INDEX IF NOT EXISTS idx_network_stats_node ON network_stats(node_id)",
-            "CREATE INDEX IF NOT EXISTS idx_messages_from_to_ts ON messages(from_id, to_id, ts DESC)",
-            "CREATE INDEX IF NOT EXISTS idx_telemetry_node_ts ON telemetry(node_id, ts DESC)"
+            "CREATE INDEX IF NOT EXISTS idx_telemetry_node_ts ON telemetry(node_id, ts DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_node_name_changes_node_id ON node_name_changes(node_id)",
+            "CREATE INDEX IF NOT EXISTS idx_node_name_changes_time ON node_name_changes(change_time DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_message_acks_packet_id ON message_acks(packet_id)",
+            "CREATE INDEX IF NOT EXISTS idx_message_acks_status ON message_acks(status)",
+            "CREATE INDEX IF NOT EXISTS idx_message_acks_acked_at ON message_acks(acked_at)"
         ]
         
         for index in indexes:
             cursor.execute(index)
-        
+
+        # Restore sender ids for old packets that were stored before the
+        # fromId fallback existed (raw JSON still has the numeric 'from').
         try:
-            cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_packets_unique ON packets(ts, from_id, raw)")
-        except:
-            pass
-        
+            backfilled = node_utils.backfill_packet_from_ids(cursor)
+            if backfilled:
+                print(f"[{now()}] 🧩 Восстановлено from_id пакетов: {backfilled}")
+        except Exception as e:
+            print(f"[{now()}] ⚠️ Не удалось восстановить from_id пакетов: {e}")
+
+        # Firmware 2.8 derives my_node_num from crc32(public_key).  A node that
+        # was already known by its legacy MAC-based id therefore gets a second
+        # row after the update.  Merge such rows so chats/nodes do not show the
+        # same physical node twice.
+        try:
+            merged = node_utils.merge_duplicate_identities(cursor)
+            if merged:
+                print(f"[{now()}] 🔗 Объединено дублей идентичности: {len(merged)}")
+        except Exception as e:
+            print(f"[{now()}] ⚠️ Не удалось объединить дубли идентичности: {e}")
+
         db.commit()
         start_cleanup_scheduler()
         
     finally:
         cursor.close()
     
-    print("✅ База данных инициализирована (WAL режим)")
-    print(f"   Индексы созданы, автоочистка через {CLEANUP_INTERVAL_HOURS}ч")
+    print("✅ База данных инициализирована")
+
+
+def _cutoff(days):
+    return (datetime.now() - timedelta(days=days)).isoformat(timespec='seconds')
+
 
 def cleanup_old_data():
-    """Очищает старые данные из БД"""
+    vacuum_needed = False
     try:
         with get_db() as cur:
-            cur.execute("""
-                DELETE FROM messages 
-                WHERE ts < datetime('now', ?)
-            """, (f'-{MAX_MESSAGES_AGE_DAYS} days',))
-            messages_deleted = cur.rowcount
-            
-            cur.execute("""
-                DELETE FROM packets 
-                WHERE ts < datetime('now', '-60 days')
-            """)
-            packets_deleted = cur.rowcount
-            
-            cur.execute("""
-                DELETE FROM traceroutes 
-                WHERE ts < datetime('now', '-14 days')
-            """)
-            traces_deleted = cur.rowcount
-            
-            cur.execute("""
-                DELETE FROM network_stats 
-                WHERE ts < datetime('now', '-30 days')
-            """)
-            stats_deleted = cur.rowcount
-            
-            if messages_deleted > 1000 or packets_deleted > 1000:
-                cur.execute("VACUUM")
-            
-            if messages_deleted > 0 or packets_deleted > 0:
+            messages_deleted = cur.execute(
+                "DELETE FROM messages WHERE ts < ?", (_cutoff(MAX_MESSAGES_AGE_DAYS),)
+            ).rowcount
+            packets_deleted = cur.execute(
+                "DELETE FROM packets WHERE ts < ?", (_cutoff(60),)
+            ).rowcount
+            traces_deleted = cur.execute(
+                "DELETE FROM traceroutes WHERE ts < ?", (_cutoff(14),)
+            ).rowcount
+            stats_deleted = cur.execute(
+                "DELETE FROM network_stats WHERE ts < ?", (_cutoff(30),)
+            ).rowcount
+            name_changes_deleted = cur.execute(
+                "DELETE FROM node_name_changes WHERE change_time < ?", (_cutoff(90),)
+            ).rowcount
+            telemetry_deleted = cur.execute(
+                "DELETE FROM telemetry WHERE ts < ?", (_cutoff(30),)
+            ).rowcount
+            acks_deleted = cur.execute(
+                "DELETE FROM message_acks WHERE acked_at < ?", (_cutoff(30),)
+            ).rowcount
+
+            vacuum_needed = messages_deleted > 1000 or packets_deleted > 1000
+
+            if messages_deleted > 0:
                 print(f"[{now()}] 🧹 Очистка БД: удалено сообщений={messages_deleted}, "
-                      f"пакетов={packets_deleted}, traceroute={traces_deleted}, статистики={stats_deleted}")
-                
+                      f"пакетов={packets_deleted}, traceroute={traces_deleted}")
+
     except Exception as e:
         print(f"[{now()}] ❌ Ошибка очистки БД: {e}")
+        return
+
+    if vacuum_needed:
+        try:
+            vacuum_conn = sqlite3.connect(DB_NAME, timeout=20.0)
+            vacuum_conn.isolation_level = None
+            vacuum_conn.execute("VACUUM")
+            vacuum_conn.close()
+            print(f"[{now()}] 🧹 VACUUM выполнен")
+        except Exception as e:
+            print(f"[{now()}] ❌ Ошибка VACUUM: {e}")
+
 
 def start_cleanup_scheduler():
-    """Запускает фоновый поток для периодической очистки"""
     def cleanup_loop():
         global running
         while running:
@@ -497,16 +1088,30 @@ def start_cleanup_scheduler():
     cleanup_thread.start()
     print(f"🧹 Запущен планировщик очистки (интервал: {CLEANUP_INTERVAL_HOURS}ч)")
 
+
 init_db()
 
-bot.start_bot()
+bot_thread = bot.start_bot()
+if bot_thread:
+    graceful.register_thread(bot_thread)
 print("🤖 Бот-автоответчик запущен в фоновом потоке")
 
-def now():
-    return datetime.now().isoformat(timespec='seconds')
+
+def log_node_name_change(node_id, old_name, new_name):
+    if not node_id or old_name == new_name:
+        return
+    try:
+        with get_db() as cur:
+            cur.execute("""
+                INSERT INTO node_name_changes (node_id, old_name, new_name, change_time)
+                VALUES (?, ?, ?, ?)
+            """, (node_id, old_name, new_name, now()))
+            print(f"[{now()}] 📝 Записано изменение имени: {old_name} → {new_name} для {node_id}")
+    except Exception as e:
+        print(f"[ERROR] log_node_name_change: {e}")
+
 
 def make_json_safe(obj):
-    """Рекурсивно преобразует объект в JSON-безопасный формат"""
     if isinstance(obj, dict):
         return {k: make_json_safe(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
@@ -520,17 +1125,54 @@ def make_json_safe(obj):
     except Exception:
         return None
 
-def update_node_last_seen(node_id):
+
+def update_node_last_seen(node_id, last_heard=None):
+    """Отмечает активность узла, сохраняя реальный lastHeard устройства."""
     if not node_id:
         return
+    heard_ts = normalize_last_heard(last_heard)
+    heard_iso = last_heard_to_iso(last_heard)
     with get_db() as cur:
-        cur.execute("UPDATE nodes SET last_seen = ? WHERE node_id = ?", 
-                   (now(), node_id))
-        cur.execute("UPDATE certificates SET last_seen = ? WHERE node_id = ?", 
-                   (now(), node_id))
+        row = cur.execute("SELECT last_seen FROM nodes WHERE node_id=?", (node_id,)).fetchone()
+        seen = seen_from_heard(row[0] if row else None, heard_iso) or now()
+        cur.execute(
+            "UPDATE nodes SET last_seen=?, last_heard=MAX(COALESCE(last_heard, 0), COALESCE(?, 0)) WHERE node_id=?",
+            (seen, heard_ts, node_id),
+        )
+        cur.execute("UPDATE certificates SET last_seen = ? WHERE node_id = ?", (now(), node_id))
+
+
+def update_node_hops(node_id, hops_away):
+    """Обновляет hops_away для узла на основе принятого пакета."""
+    if not node_id or hops_away is None:
+        return
+    try:
+        hops_away = int(hops_away)
+    except (TypeError, ValueError):
+        return
+    if hops_away < 0:
+        return
+    with get_db() as cur:
+        cur.execute("""
+            UPDATE nodes
+            SET hops_away = ?, has_hops_away = 1
+            WHERE node_id = ?
+        """, (hops_away, node_id))
+
+
+def update_node_signal(node_id, snr=None):
+    """Обновляет SNR узла на основе принятого пакета."""
+    if not node_id or snr is None:
+        return
+    try:
+        snr = float(snr)
+    except (TypeError, ValueError):
+        return
+    with get_db() as cur:
+        cur.execute("UPDATE nodes SET snr = ? WHERE node_id = ?", (snr, node_id))
+
 
 def get_node_name_from_interface(node_id):
-    """Пытается получить имя узла из интерфейса Meshtastic"""
     if not node_id:
         return None, None
     with interface_lock:
@@ -545,15 +1187,14 @@ def get_node_name_from_interface(node_id):
             return long_name, short_name
     return None, None
 
+
 def should_collect_stats(node_id):
-    """Проверяет, нужно ли собирать статистику для узла"""
     if not COLLECT_STATS:
         return False
     
     if COLLECT_STATS_ALL_ROLES:
         return True
     
-    # Собираем статистику только для роутеров и ретрансляторов
     with get_db() as cur:
         row = cur.execute("SELECT role FROM nodes WHERE node_id=?", (node_id,)).fetchone()
         if row and row[0] in ('ROUTER', 'REPEATER'):
@@ -561,14 +1202,18 @@ def should_collect_stats(node_id):
     
     return False
 
-def ensure_node_exists(node_id):
-    """Создает узел в БД, если его нет, с минимальной информацией"""
+
+def ensure_node_exists(node_id, last_heard=None):
     if not node_id:
         return
+    if app_config.is_ignored_service_node(node_id):
+        return
+    heard_ts = normalize_last_heard(last_heard)
+    heard_iso = last_heard_to_iso(last_heard)
     with get_db() as cur:
         existing = cur.execute("SELECT node_id, long_name FROM nodes WHERE node_id=?", (node_id,)).fetchone()
         if not existing:
-            # Пытаемся получить имя узла из кэша интерфейса
+            seen = heard_iso or now()
             long_name = node_id
             short_name = node_id[-4:] if len(node_id) > 4 else node_id
             
@@ -578,21 +1223,23 @@ def ensure_node_exists(node_id):
             if interface_short:
                 short_name = interface_short
             
-            cur.execute("""
-                INSERT INTO nodes (node_id, long_name, short_name, first_seen, last_seen)
-                VALUES (?, ?, ?, ?, ?)
-            """, (node_id, long_name, short_name, now(), now()))
+            long_name = validate_node_name(long_name, max_length=63, is_short=False) or node_id
+            short_name = validate_node_name(short_name, max_length=4, is_short=True) or (node_id[-4:] if len(node_id) > 4 else node_id)
             
-            # Создаём запись в certificates
+            is_temp_name = (long_name == node_id)
+            
+            cur.execute("""
+                INSERT INTO nodes (node_id, long_name, short_name, first_seen, last_seen, last_heard, temp_name)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (node_id, long_name, short_name, now(), seen, heard_ts, 1 if is_temp_name else 0))
+            
             cur.execute("""
                 INSERT OR IGNORE INTO certificates (node_id, valid, status, public_key, first_seen, last_seen, key_changed)
                 VALUES (?, 0, 'none', NULL, ?, ?, 0)
             """, (node_id, now(), now()))
             
-            # Уведомление о новой ноде
             print(f"[{now()}] 🆕 НОВАЯ НОДА: {long_name} ({short_name}) ID: {node_id}")
             
-            # WebSocket уведомление
             try:
                 ws_module.notify_node_update({
                     'node_id': node_id,
@@ -600,204 +1247,181 @@ def ensure_node_exists(node_id):
                     'short_name': short_name,
                     'hw_model': '',
                     'role': 'CLIENT',
-                    'last_seen': now(),
-                    'firmware_version': '0.0.0',
-                    'is_new': True
+                    'last_seen': seen,
+                    'firmware_version': None,
+                    'is_new': True,
+                    'is_temp_name': is_temp_name
                 })
-            except:
+            except Exception as e:
                 pass
             
             if DEBUG_PACKETS:
                 print(f"[DEBUG] Создан новый узел: {node_id} -> {long_name} ({short_name})")
         else:
-            # Узел существует - обновляем last_seen
-            cur.execute("UPDATE nodes SET last_seen = ? WHERE node_id = ?", (now(), node_id))
+            seen_row = cur.execute("SELECT last_seen FROM nodes WHERE node_id=?", (node_id,)).fetchone()
+            seen = seen_from_heard(seen_row[0] if seen_row else None, heard_iso) or now()
+            cur.execute(
+                "UPDATE nodes SET last_seen=?, last_heard=MAX(COALESCE(last_heard, 0), COALESCE(?, 0)) WHERE node_id=?",
+                (seen, heard_ts, node_id),
+            )
             cur.execute("UPDATE certificates SET last_seen = ? WHERE node_id = ?", (now(), node_id))
             
-            # Если имя временное - обновляем из интерфейса
             if existing[1] and existing[1] == node_id:
                 interface_long, interface_short = get_node_name_from_interface(node_id)
                 if interface_long and interface_long != node_id:
                     old_name = existing[1]
-                    short_name = interface_short if interface_short else (node_id[-4:] if len(node_id) > 4 else node_id)
+                    
+                    new_long_name = validate_node_name(interface_long, max_length=63, is_short=False) or node_id
+                    short_name = validate_node_name(interface_short, max_length=4, is_short=True) or (node_id[-4:] if len(node_id) > 4 else node_id)
+                    
                     cur.execute("""
                         UPDATE nodes 
-                        SET long_name = ?, short_name = ?, last_seen = ?
+                        SET long_name = ?, short_name = ?, last_seen = ?, temp_name = 0
                         WHERE node_id = ?
-                    """, (interface_long, short_name, now(), node_id))
+                    """, (new_long_name, short_name, seen, node_id))
                     
-                    # Уведомление об изменении имени
-                    print(f"[{now()}] ✏️ ИЗМЕНЕНО ИМЯ УЗЛА: {old_name} → {interface_long} ({short_name}) ID: {node_id}")
+                    print(f"[{now()}] 🆕 Узел получил реальное имя: {new_long_name} ({short_name}) ID: {node_id}")
                     
-                    # WebSocket уведомление
                     try:
                         ws_module.notify_node_update({
                             'node_id': node_id,
-                            'long_name': interface_long,
+                            'long_name': new_long_name,
                             'short_name': short_name,
-                            'last_seen': now(),
-                            'name_changed': True,
+                            'last_seen': seen,
+                            'first_real_name': True,
                             'old_name': old_name
                         })
-                    except:
+                    except Exception as e:
                         pass
-                    
-                    if DEBUG_PACKETS:
-                        print(f"[DEBUG] Обновлён узел: {node_id} -> {interface_long} ({short_name})")
 
-def upsert_node(node_id, u):
+
+def upsert_node(node_id, user_data, last_heard=None):
     if not node_id:
         return
+    if app_config.is_ignored_service_node(node_id):
+        return
+    
+    heard_ts = normalize_last_heard(last_heard)
+    heard_iso = last_heard_to_iso(last_heard)
+    
     with get_db() as cur:
-        existing = cur.execute("SELECT first_seen, long_name, short_name FROM nodes WHERE node_id=?", (node_id,)).fetchone()
-        first = existing[0] if existing else now()
+        existing = cur.execute("""
+            SELECT node_id, long_name, short_name, role, hw_model, 
+                   firmware_version, first_seen, temp_name, last_seen
+            FROM nodes WHERE node_id = ?
+        """, (node_id,)).fetchone()
         
-        # Проверяем, было ли изменение имени
+        first_seen = existing[6] if existing and len(existing) > 6 else now()
         old_long_name = existing[1] if existing and len(existing) > 1 else None
-        old_short_name = existing[2] if existing and len(existing) > 2 else None
+        prev_temp_name = existing[7] if existing and len(existing) > 7 else None
+        current_seen = existing[8] if existing and len(existing) > 8 else None
+        update_seen = seen_from_heard(current_seen, heard_iso)
         
-        long_name = u.get('longName', node_id)
-        short_name = u.get('shortName', node_id[-4:] if len(node_id) > 4 else node_id)
-        hw_model = u.get('hwModel', '')
-        role = u.get('role', 'CLIENT')
-        mac_addr = u.get('macaddr', '')
+        raw_long_name = user_data.get('longName', node_id)
+        raw_short_name = user_data.get('shortName', node_id[-4:] if len(node_id) > 4 else node_id)
+        
+        long_name = validate_node_name(raw_long_name, max_length=63, is_short=False) or node_id
+        short_name = validate_node_name(raw_short_name, max_length=4, is_short=True) or (node_id[-4:] if len(node_id) > 4 else node_id)
+        
+        hw_model = user_data.get('hwModel', '')
+        role = user_data.get('role', 'CLIENT')
+        firmware_version = user_data.get('firmwareVersion') or None
+        if firmware_version in ('', '0.0.0'):
+            firmware_version = None
         
         default_short = node_id[-4:] if len(node_id) > 4 else node_id
         
-        # Не сохраняем временные имена (node_id как long_name)
         if long_name == node_id:
             interface_long, interface_short = get_node_name_from_interface(node_id)
             if interface_long and interface_long != node_id:
-                long_name = interface_long
+                long_name = validate_node_name(interface_long, max_length=63, is_short=False) or node_id
             if interface_short:
-                short_name = interface_short
-        
+                short_name = validate_node_name(interface_short, max_length=4, is_short=True) or default_short
+
+        # For a brand-new node temp_name must reflect whether we actually have a
+        # real name. It used to default to 1, so nodes first seen via
+        # onConnection stayed marked temporary even with a real name.
+        is_temp_name = prev_temp_name if prev_temp_name is not None else (1 if long_name == node_id else 0)
+
         cur.execute("""
-            INSERT INTO nodes (node_id, long_name, short_name, hw_model, role, mac_addr, first_seen, last_seen)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO nodes (
+                node_id, long_name, short_name, hw_model, role, 
+                firmware_version, first_seen, last_seen, last_heard, temp_name
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(node_id) DO UPDATE SET
-            long_name = CASE 
-                WHEN excluded.long_name != node_id THEN excluded.long_name 
-                ELSE long_name 
-            END,
-            short_name = CASE 
-                WHEN excluded.short_name != ? THEN excluded.short_name 
-                ELSE short_name 
-            END,
-            hw_model = excluded.hw_model, 
-            role = excluded.role,
-            mac_addr = excluded.mac_addr, 
-            last_seen = excluded.last_seen
-        """, (node_id, long_name, short_name, hw_model, role, mac_addr, first, now(), default_short))
+                long_name = CASE WHEN excluded.long_name != node_id THEN excluded.long_name ELSE long_name END,
+                short_name = excluded.short_name,
+                hw_model = excluded.hw_model,
+                role = excluded.role,
+                firmware_version = COALESCE(excluded.firmware_version, nodes.firmware_version),
+                last_seen = CASE
+                    WHEN ? IS NULL THEN nodes.last_seen
+                    WHEN ? > nodes.last_seen THEN ?
+                    ELSE nodes.last_seen
+                END,
+                last_heard = MAX(COALESCE(nodes.last_heard, 0), COALESCE(?, 0)),
+                temp_name = CASE 
+                    WHEN nodes.temp_name = 1 AND excluded.long_name != node_id THEN 0 
+                    ELSE nodes.temp_name 
+                END
+        """, (
+            node_id, long_name, short_name, hw_model, role, firmware_version,
+            first_seen, heard_iso or now(), heard_ts, is_temp_name,
+            update_seen, update_seen, update_seen, heard_ts,
+        ))
         
-        # Проверяем, изменилось ли имя
-        name_changed = False
-        if old_long_name and old_long_name != node_id and long_name != old_long_name:
-            name_changed = True
+        # Определяем, является ли это реальным изменением имени
+        is_real_change = (old_long_name and 
+                         old_long_name != node_id and 
+                         long_name != old_long_name and 
+                         long_name != node_id)
+        
+        # Проверяем, было ли это первое получение реального имени
+        is_first_real_name = (is_temp_name == 1 and old_long_name and old_long_name == node_id and long_name != node_id)
+        
+        if is_real_change:
+            # Реальное изменение имени существующего узла - записываем в историю!
             print(f"[{now()}] ✏️ ИЗМЕНЕНО ИМЯ УЗЛА: {old_long_name} → {long_name} ID: {node_id}")
-        
-        if old_short_name and short_name != old_short_name and short_name != default_short:
-            if not name_changed:
-                print(f"[{now()}] ✏️ ИЗМЕНЕНО КОРОТКОЕ ИМЯ УЗЛА: {old_short_name} → {short_name} ID: {node_id}")
-            name_changed = True
-        
-        if name_changed:
+            log_node_name_change(node_id, old_long_name, long_name)
+            
             try:
                 ws_module.notify_node_update({
                     'node_id': node_id,
                     'long_name': long_name,
                     'short_name': short_name,
-                    'last_seen': now(),
+                    'last_seen': update_seen or current_seen or now(),
                     'name_changed': True,
                     'old_name': old_long_name
                 })
-            except:
+            except Exception as e:
+                pass
+                
+        elif is_first_real_name:
+            # Первое получение реального имени - НЕ ЗАПИСЫВАЕМ в историю изменений!
+            print(f"[{now()}] 🆕 Узел получил реальное имя: {long_name} (было временное {old_long_name}) ID: {node_id}")
+            
+            try:
+                ws_module.notify_node_update({
+                    'node_id': node_id,
+                    'long_name': long_name,
+                    'short_name': short_name,
+                    'last_seen': update_seen or current_seen or now(),
+                    'first_real_name': True,
+                    'old_name': old_long_name
+                })
+            except Exception as e:
                 pass
         
-        # Убеждаемся, что запись в certificates существует
         cur.execute("""
             INSERT OR IGNORE INTO certificates (node_id, valid, status, public_key, first_seen, last_seen, key_changed)
             VALUES (?, 0, 'none', NULL, ?, ?, 0)
         """, (node_id, now(), now()))
 
-def check_certificate_status(node_id, public_key, firmware_version='0.0.0'):
-    try:
-        ver_parts = firmware_version.split('.')
-        major = int(ver_parts[0]) if len(ver_parts) > 0 else 0
-        minor = int(ver_parts[1]) if len(ver_parts) > 1 else 1
-        if major < 2 or (major == 2 and minor < 5):
-            return 'old_firmware'
-    except:
-        pass
-    
-    if not public_key or len(public_key) == 0:
-        return 'none'
-    
-    with get_db() as cur:
-        existing = cur.execute(
-            "SELECT public_key, key_changed FROM certificates WHERE node_id=?", 
-            (node_id,)
-        ).fetchone()
-        
-        if existing and existing[0]:
-            old_key = existing[0]
-            if old_key and old_key != public_key:
-                return 'changed'
-    
-    return 'verified'
-
-def update_certificate(node_id, public_key, firmware_version='0.0.0'):
-    if not node_id:
-        return
-    
-    status = check_certificate_status(node_id, public_key, firmware_version)
-    
-    with get_db() as cur:
-        # Убеждаемся, что запись существует
-        cur.execute("""
-            INSERT OR IGNORE INTO certificates (node_id, valid, status, public_key, first_seen, last_seen, key_changed)
-            VALUES (?, 0, 'none', NULL, ?, ?, 0)
-        """, (node_id, now(), now()))
-        
-        existing = cur.execute(
-            "SELECT public_key, first_seen FROM certificates WHERE node_id=?", 
-            (node_id,)
-        ).fetchone()
-        
-        key_changed = 0
-        first_seen = now()
-        
-        if existing:
-            if existing[0] and existing[0] != public_key and public_key:
-                key_changed = 1
-            if existing[1]:
-                first_seen = existing[1]
-        
-        cur.execute("""
-            INSERT OR REPLACE INTO certificates (node_id, valid, status, public_key, first_seen, last_seen, key_changed)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, (
-            node_id,
-            1 if status == 'verified' else 0,
-            status,
-            public_key,
-            first_seen,
-            now(),
-            key_changed
-        ))
-        
-        try:
-            cur.execute("UPDATE nodes SET public_key = ?, firmware_version = ? WHERE node_id = ?",
-                       (public_key, firmware_version, node_id))
-        except:
-            pass
 
 def get_name(node_id):
-    """Возвращает имя узла с защитой от None"""
     if not node_id:
         return "?"
-    with interface_lock:
-        iface = iface_ref[0]
+    iface = iface_ref[0]
     if iface:
         n = (iface.nodes or {}).get(node_id, {})
         name = n.get('user', {}).get('longName')
@@ -812,319 +1436,224 @@ def get_name(node_id):
             return row[0]
         return node_id[-4:] if len(node_id) > 4 else node_id
 
-def get_hops_text(hops):
-    if hops == 0:
-        return "прямое"
-    elif hops == 1:
-        return "1 хоп"
-    else:
-        return f"{hops} хопов"
 
-def save_channels_to_db(channels_data):
-    with get_db() as cur:
-        cur.execute("DELETE FROM channels")
+def get_my_id():
+    with interface_lock:
+        iface = iface_ref[0]
+    
+    if iface and iface.myInfo:
+        return '!' + format(iface.myInfo.my_node_num, 'x')
+    return None
+
+
+def _send_text_now(text: str, dest: str, channel: int = 0, want_ack: bool = True,
+                   reply_id=None, hop_limit=None, retry_count: int = 0) -> Dict[str, Any]:
+    with interface_lock:
+        iface = iface_ref[0]
+    
+    if not iface:
+        return {'ok': False, 'error': 'radio offline', 'packet_id': None}
+    
+    if not text or len(text) == 0:
+        return {'ok': False, 'error': 'empty message', 'packet_id': None}
+    
+    if len(text) > MAX_MESSAGE_LENGTH:
+        return {'ok': False, 'error': f'Text too long (max {MAX_MESSAGE_LENGTH} chars)', 'packet_id': None}
+    
+    is_broadcast = dest == 'broadcast' or dest == ''
+    is_channel = dest.startswith('#')
+    is_private = dest.startswith('!')
+    
+    if is_channel:
+        try:
+            channel_idx = int(dest[1:])
+            if not validate_channel_index(channel_idx):
+                return {'ok': False, 'error': f'Channel index must be 0-{MAX_CHANNEL_INDEX}', 'packet_id': None}
+        except ValueError:
+            return {'ok': False, 'error': 'Invalid channel format', 'packet_id': None}
+    
+    if is_broadcast:
+        destination = BROADCAST_NUM
+        channel_idx = 0
+        display_dest = 'broadcast'
+    elif is_channel:
+        destination = BROADCAST_NUM
+        channel_idx = int(dest[1:])
+        display_dest = dest
+    else:
+        clean_dest = dest.replace('!', '')
+        try:
+            destination = int(clean_dest, 16)
+        except ValueError:
+            return {'ok': False, 'error': 'Invalid node ID format', 'packet_id': None}
+        channel_idx = channel
+        display_dest = dest
+    
+    try:
+        result = iface.sendText(
+            text=text,
+            destinationId=destination,
+            wantAck=want_ack,
+            wantResponse=False,
+            channelIndex=channel_idx,
+            replyId=reply_id,
+            hopLimit=hop_limit
+        )
+    except Exception as e:
+        print(f"[ERROR] send_text_with_ack: {e}")
+        return {'ok': False, 'error': str(e), 'packet_id': None}
+
+    try:
+        packet_id = result.id if hasattr(result, 'id') else None
         
         ts = now()
-        for ch in channels_data:
-            cur.execute("""
-                INSERT INTO channels (ts, channel_index, name, role, has_psk, psk_preview, uplink_enabled, downlink_enabled)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                ts,
-                ch.get('index', 0),
-                ch.get('name', ''),
-                1 if ch.get('role') == 'PRIMARY' else 0,
-                1 if ch.get('has_psk') else 0,
-                ch.get('psk_preview', ''),
-                1 if ch.get('uplink_enabled') else 0,
-                1 if ch.get('downlink_enabled') else 0
-            ))
-    
-    print(f"✅ Сохранено {len(channels_data)} каналов в БД")
-
-def get_channels_from_interface(interface):
-    channels = []
-    try:
-        if hasattr(interface.localNode, 'channels') and interface.localNode.channels:
-            ch_data = interface.localNode.channels
-            
-            if isinstance(ch_data, dict):
-                items = ch_data.items()
-            elif isinstance(ch_data, list):
-                items = enumerate(ch_data)
+        my_id = get_my_id() or ('!' + format(iface.myInfo.my_node_num, 'x') if iface.myInfo else 'me')
+        
+        with get_db() as cur:
+            if is_channel:
+                cur.execute("""
+                    INSERT INTO messages (ts, from_id, to_id, text, outgoing, hops_away, channel, packet_id, delivery_status, reply_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (ts, my_id, f"#{channel_idx}", text, 1, 0, channel_idx, packet_id, 'SENDING', reply_id))
             else:
-                items = []
+                cur.execute("""
+                    INSERT INTO messages (ts, from_id, to_id, text, outgoing, hops_away, channel, packet_id, delivery_status, reply_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (ts, my_id, display_dest, text, 1, 0, channel_idx, packet_id, 'SENDING', reply_id))
             
-            for idx, channel in items:
-                if not channel:
-                    continue
-                
-                channel_info = {
-                    'index': idx,
-                    'name': '',
-                    'role': 'DISABLED',
-                    'has_psk': False,
-                    'psk_preview': ''
-                }
-                
-                if hasattr(channel, 'settings'):
-                    settings = channel.settings
-                    if hasattr(settings, 'name') and settings.name:
-                        channel_info['name'] = settings.name
-                    
-                    if hasattr(settings, 'psk') and settings.psk:
-                        psk = settings.psk
-                        if psk and len(psk) > 0:
-                            channel_info['has_psk'] = True
-                            if isinstance(psk, bytes):
-                                channel_info['psk_preview'] = psk.hex()[:16] + '...'
-                            else:
-                                channel_info['psk_preview'] = str(psk)[:16] + '...'
-                    
-                    if hasattr(settings, 'role'):
-                        role_value = settings.role
-                        if role_value == 0:
-                            channel_info['role'] = 'PRIMARY'
-                        elif role_value == 1:
-                            channel_info['role'] = 'SECONDARY'
-                        else:
-                            channel_info['role'] = 'DISABLED'
-                    else:
-                        if idx == 0:
-                            channel_info['role'] = 'PRIMARY'
-                        else:
-                            channel_info['role'] = 'DISABLED'
-                
-                channels.append(channel_info)
-    except Exception as e:
-        print(f"Ошибка получения каналов: {e}")
-        import traceback
-        traceback.print_exc()
-    
-    return channels
-
-def load_channels_from_interface(interface):
-    try:
-        channels_data = get_channels_from_interface(interface)
+            message_id = cur.lastrowid
         
-        if channels_data:
-            save_channels_to_db(channels_data)
-            print(f"📻 Загружено {len(channels_data)} каналов")
-            
-            primary = next((ch for ch in channels_data if ch['role'] == 'PRIMARY'), None)
-            if primary:
-                print(f"   Первичный канал: {primary['name'] or 'Канал 0'}")
-            
-            private = [ch for ch in channels_data if ch['role'] == 'SECONDARY' and ch['has_psk']]
-            if private:
-                print(f"   Приватные каналы: {len(private)}")
-                for ch in private:
-                    print(f"     - #{ch['index']}: {ch['name'] or 'Без имени'}")
-        else:
-            print("⚠️ Не удалось загрузить каналы")
+        registered = False
+        if want_ack and packet_id and hasattr(result, 'id'):
+            registered = ack_nak.register_pending_ack(
+                request_id=result.id,
+                packet_id=packet_id,
+                dest=display_dest,
+                channel_id=display_dest,
+                message_id=message_id,
+                retry_count=retry_count
+            )
         
-        return channels_data
+        if want_ack and not registered:
+            with get_db() as cur:
+                cur.execute(
+                    "UPDATE messages SET delivery_status='SENT' WHERE id=?", (message_id,)
+                )
+        
+        return {
+            'ok': True,
+            'packet_id': packet_id,
+            'message_id': message_id,
+            'request_id': result.id if hasattr(result, 'id') else None,
+            'status': 'SENDING' if registered else 'SENT'
+        }
         
     except Exception as e:
-        print(f"❌ Ошибка загрузки каналов: {e}")
-        import traceback
-        traceback.print_exc()
-        return []
+        print(f"[ERROR] send_text_with_ack (после отправки): {e}")
+        return {
+            'ok': True,
+            'warning': str(e),
+            'packet_id': result.id if hasattr(result, 'id') else None,
+            'status': 'SENT'
+        }
 
-def get_channels_from_db():
+
+def send_text_with_ack(text: str, dest: str, channel: int = 0, want_ack: bool = True,
+                       reply_id=None, hop_limit=None, retry_count: int = 0,
+                       _wait: bool = True) -> Dict[str, Any]:
+    """
+    Отправка текста через очередь с интервалом 2 с между пакетами.
+
+    Прошивка отклоняет TEXT_MESSAGE_APP, отправленные чаще чем раз в 2 секунды
+    (RATE_LIMIT_EXCEEDED), поэтому повторяем это ограничение на своей стороне.
+    """
+    def job():
+        return _send_text_now(
+            text=text, dest=dest, channel=channel, want_ack=want_ack,
+            reply_id=reply_id, hop_limit=hop_limit, retry_count=retry_count,
+        )
+
+    return message_queue.default_queue.enqueue(job, wait=_wait)
+
+
+def retry_nak_message(ack_data, retry_count):
+    """Повторная отправка сообщения, получившего NAK."""
+    message_id = ack_data.get('message_id')
+    dest = ack_data.get('dest') or 'broadcast'
+    channel = 0
+    if dest.startswith('#'):
+        try:
+            channel = int(dest[1:])
+        except ValueError:
+            channel = 0
+        dest = 'broadcast'
+
     with get_db() as cur:
-        rows = cur.execute("""
-            SELECT channel_index, name, role, has_psk, psk_preview, uplink_enabled, downlink_enabled, ts
-            FROM channels 
-            ORDER BY channel_index
-        """).fetchall()
-        
-        channels = []
-        for row in rows:
-            channels.append({
-                'index': row[0],
-                'name': row[1],
-                'role': 'PRIMARY' if row[2] == 1 else 'SECONDARY' if row[2] == 0 else 'DISABLED',
-                'has_psk': bool(row[3]),
-                'psk_preview': row[4] or '',
-                'uplink_enabled': bool(row[5]),
-                'downlink_enabled': bool(row[6]),
-                'ts': row[7]
-            })
-        
-        return channels
+        row = cur.execute(
+            "SELECT text FROM messages WHERE id=?", (message_id,)
+        ).fetchone()
+    if not row or not row[0]:
+        print(f"[ACK/NAK] Нет текста сообщения {message_id} для повтора")
+        return None
 
-def get_certificates_from_interface(interface):
-    certificates = {}
-    
-    if not interface or not interface.nodes:
-        return certificates
-    
-    try:
-        for node_id, node_data in interface.nodes.items():
-            user_data = node_data.get('user', {})
-            public_key = user_data.get('publicKey', '')
-            firmware_version = node_data.get('firmwareVersion', '0.0.0')
-            hw_model = node_data.get('hwModel', '')
-            
-            status = check_certificate_status(node_id, public_key, firmware_version)
-            
-            certificates[node_id] = {
-                'valid': status == 'verified',
-                'status': status,
-                'public_key': public_key[:16] + '...' if public_key else None,
-                'firmware_version': firmware_version,
-                'hw_model': hw_model,
-                'last_check': now()
-            }
-            
-            update_certificate(node_id, public_key, firmware_version)
-            
-    except Exception as e:
-        print(f"Ошибка получения сертификатов: {e}")
-        import traceback
-        traceback.print_exc()
-    
-    return certificates
+    return send_text_with_ack(
+        row[0], dest, channel=channel, want_ack=True,
+        retry_count=retry_count, _wait=False
+    )
 
-def debug_print_incoming_packet(packet, ts, from_id, to_id, portnum, actual_hops, decoded):
-    global DEBUG_PACKETS
-    if not DEBUG_PACKETS:
-        return
-    
-    channel_from_packet = packet.get('channel', 0)
-    
-    from_name = get_name(from_id) if from_id else "?"
-    to_name = get_name(to_id) if to_id else "broadcast"
-    
-    print(f"\n{'─' * 60}")
-    print(f"📥 [INCOMING] Пакет от {now()}")
-    print(f"   ├─ From: {from_id} ({from_name})")
-    print(f"   ├─ To: {to_id} ({to_name})")
-    print(f"   ├─ Portnum: {portnum}")
-    print(f"   ├─ Hops: {actual_hops} (hopStart={packet.get('hopStart',0)}, hopLimit={packet.get('hopLimit',0)})")
-    print(f"   ├─ SNR: {packet.get('rxSnr', 'N/A')} dB")
-    print(f"   ├─ RSSI: {packet.get('rxRssi', 'N/A')}")
-    print(f"   ├─ Channel (packet): {channel_from_packet}")
-    print(f"   └─ Raw ID: {packet.get('id', 'N/A')}")
-    
-    if portnum == 'TEXT_MESSAGE_APP':
-        text = decoded.get('text', '')
-        print(f"   📝 Текст: {text[:100]}{'...' if len(text) > 100 else ''}")
-    elif portnum == 'POSITION_APP':
-        pos = decoded.get('position', {})
-        lat, lon = pos.get('latitude'), pos.get('longitude')
-        if lat and lon:
-            print(f"   📍 Позиция: {lat:.6f}, {lon:.6f}")
-    elif portnum == 'TELEMETRY_APP':
-        dm = decoded.get('telemetry', {}).get('deviceMetrics', {})
-        if dm:
-            print(f"   🔋 Телеметрия: {dm.get('batteryLevel', 'N/A')}%, {dm.get('voltage', 'N/A')}V")
-    elif portnum == 'NODEINFO_APP':
-        user = decoded.get('user', {})
-        print(f"   👤 Инфо узла: {user.get('longName', 'N/A')} ({user.get('hwModel', 'N/A')})")
-    elif portnum == 'LOCAL_STATS_APP':
-        stats = decoded.get('localStats', {})
-        if stats:
-            print(f"   📊 Статистика: TX={stats.get('num_packets_tx',0)}, RX={stats.get('num_packets_rx',0)}")
-    elif portnum in ('ROUTING_APP', 'TRACEROUTE_APP'):
-        print(f"   🔍 Traceroute/Routing пакет")
-    
-    if DEBUG_PACKETS:
-        print(f"\n   📦 [RAW PACKET DUMP]")
-        print(f"   ├─ Все поля пакета:")
-        for key, value in packet.items():
-            if key == 'decoded':
-                continue
-            print(f"   │   ├─ {key}: {value}")
-        
-        if 'decoded' in packet:
-            print(f"   ├─ decoded поля:")
-            for key, value in packet['decoded'].items():
-                print(f"   │   ├─ {key}: {value}")
-        
-        print(f"   ├─ [CHANNEL DEBUG]")
-        print(f"   │   ├─ packet.get('channel'): {packet.get('channel', 'NOT FOUND')}")
-        print(f"   │   ├─ decoded.get('channel'): {decoded.get('channel', 'NOT FOUND')}")
-        
-        print(f"{'─' * 60}")
 
-def debug_print_outgoing_message(to_id, text, channel_num=None, dest=None):
-    global DEBUG_OUTGOING
-    if not DEBUG_OUTGOING:
-        return
-    
-    # Определяем правильное отображение
-    if dest and dest.startswith('#'):
-        display_dest = dest
-        actual_channel = int(dest[1:]) if dest[1:].isdigit() else (channel_num or 0)
-    elif channel_num is not None:
-        display_dest = f"#{channel_num}"
-        actual_channel = channel_num
-    else:
-        display_dest = "broadcast"
-        actual_channel = 0
-    
-    print(f"\n{'─' * 60}")
-    print(f"📤 [OUTGOING] Сообщение от {now()}")
-    print(f"   ├─ To: {display_dest}")
-    print(f"   ├─ Text: {text[:100]}{'...' if len(text) > 100 else ''}")
-    print(f"   ├─ Channel: {actual_channel}")
-    print(f"   └─ Length: {len(text)} символов")
-    print(f"{'─' * 60}")
+ack_nak.set_retry_callback(retry_nak_message)
 
-def debug_print_outgoing_traceroute(dest):
-    global DEBUG_OUTGOING
-    if not DEBUG_OUTGOING:
-        return
-    
-    print(f"\n{'─' * 60}")
-    print(f"🔍 [OUTGOING] Traceroute от {now()}")
-    print(f"   ├─ Destination: {dest}")
-    print(f"   ├─ Type: Запрос маршрута")
-    print(f"   └─ Status: Отправлен асинхронно")
-    print(f"{'─' * 60}")
 
 def onReceive(packet, interface):
     ts = now()
-    from_id = packet.get('fromId', '')
-    to_id = packet.get('toId', '')
-    
-    # Защита от None
-    if from_id is None:
-        from_id = ''
-    if to_id is None:
-        to_id = ''
+    from_id = packet.get('fromId') or node_utils.node_num_to_id(packet.get('from'))
+    to_id = packet.get('toId') or node_utils.node_num_to_id(packet.get('to'), is_dest=True)
     
     decoded = packet.get('decoded', {})
     portnum = decoded.get('portnum', 'UNKNOWN')
+    
+    # On the very first NODEINFO packet the library cannot map the sender to an
+    # id yet (the node isn't in its DB), so fall back to the id from the payload.
+    if not from_id and portnum == 'NODEINFO_APP':
+        from_id = (decoded.get('user') or {}).get('id') or ''
     
     channel = packet.get('channel', 0)
     if channel is None:
         channel = 0
     
     actual_hops = get_actual_hops(packet)
+    packet_id = packet.get('id', 0)
     
     hop_start = packet.get('hopStart', 0)
     hop_limit = packet.get('hopLimit', 0)
     is_broadcast = to_id in ('broadcast', '^all', '') or to_id is None
 
-    debug_print_incoming_packet(packet, ts, from_id, to_id, portnum, actual_hops, decoded)
+    # 2.8: XEdDSA-подпись Data, ack_proof в ответах ROUTING_APP и PKI-шифрование.
+    security = node_utils.extract_packet_security(decoded, packet)
+    signature = security['signature']
+    ack_proof = security['ack_proof']
+    pki_encrypted = 1 if security['pki_encrypted'] else 0
 
     if from_id:
-        update_node_last_seen(from_id)
-        ensure_node_exists(from_id)
+        update_node_last_seen(from_id, packet.get('rxTime'))
+        ensure_node_exists(from_id, packet.get('rxTime'))
+        update_node_hops(from_id, actual_hops)
+        update_node_signal(from_id, packet.get('rxSnr'))
     
     if to_id and not is_broadcast:
-        update_node_last_seen(to_id)
-        ensure_node_exists(to_id)
+        update_node_last_seen(to_id, packet.get('rxTime'))
+        ensure_node_exists(to_id, packet.get('rxTime'))
 
     with get_db() as cur:
-        cur.execute("INSERT INTO packets (ts,from_id,to_id,portnum,hops_away,snr,rssi,raw) VALUES (?,?,?,?,?,?,?,?)",
+        cur.execute("""INSERT INTO packets
+            (ts,from_id,to_id,portnum,hops_away,snr,rssi,raw,signature,ack_proof,pki_encrypted)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
             (ts, from_id, to_id, portnum,
              actual_hops,
              packet.get('rxSnr'), packet.get('rxRssi'),
-             json.dumps(make_json_safe(packet))))
+             json.dumps(make_json_safe(packet)),
+             signature or None, ack_proof or None, pki_encrypted))
 
         if portnum == 'TEXT_MESSAGE_APP':
             text = decoded.get('text', '')
@@ -1136,8 +1665,11 @@ def onReceive(packet, interface):
             else:
                 display_to_id = to_id
             
-            cur.execute("INSERT INTO messages (ts,from_id,to_id,text,outgoing,hops_away,channel) VALUES (?,?,?,?,?,?,?)",
-                (ts, from_id, display_to_id, text, 0, actual_hops, channel))
+            cur.execute("""
+                INSERT INTO messages (ts,from_id,to_id,text,outgoing,hops_away,channel,packet_id,delivery_status,reply_id)
+                VALUES (?,?,?,?,?,?,?,?,?,?)
+            """, (ts, from_id, display_to_id, text, 0, actual_hops, channel, packet_id, 'DELIVERED',
+                   decoded.get('replyId') or (decoded.get('data') or {}).get('replyId')))
             
             hops_text = get_hops_text(actual_hops)
             from_name = get_name(from_id) if from_id else "?"
@@ -1158,7 +1690,10 @@ def onReceive(packet, interface):
                     'outgoing': 0,
                     'hops_away': actual_hops,
                     'channel': channel,
-                    'from_name': from_name
+                    'from_name': from_name,
+                    'packet_id': packet_id,
+                    'reply_id': decoded.get('replyId') or (decoded.get('data') or {}).get('replyId'),
+                    'delivery_status': 'DELIVERED'
                 })
             except:
                 pass
@@ -1167,69 +1702,95 @@ def onReceive(packet, interface):
             if should_collect_stats(from_id):
                 pos = decoded.get('position', {})
                 lat, lon = pos.get('latitude'), pos.get('longitude')
-                if lat and lon:
+                if lat is not None and lon is not None and not (lat == 0 and lon == 0):
                     cur.execute("INSERT INTO positions (ts,node_id,latitude,longitude,altitude,source) VALUES (?,?,?,?,?,?)",
-                        (ts, from_id, lat, lon, pos.get('altitude',0), pos.get('locationSource','')))
+                        (ts, from_id, lat, lon, pos.get('altitude',0), pos.get('locationSource', '')))
                     print(f"[{ts}] 📍 {get_name(from_id) if from_id else '?'}: {lat:.5f}, {lon:.5f}")
-            elif DEBUG_PACKETS:
-                print(f"[{ts}] 📍 Пропущена позиция от {get_name(from_id)} (статистика отключена)")
+                    update_node_from_position(from_id, {
+                        'latitude': lat,
+                        'longitude': lon,
+                        'altitude': pos.get('altitude', 0)
+                    })
 
         elif portnum == 'TELEMETRY_APP':
             if should_collect_stats(from_id):
                 dm = decoded.get('telemetry', {}).get('deviceMetrics', {})
-                if dm.get('batteryLevel') is not None:
-                    cur.execute("INSERT INTO telemetry (ts,node_id,battery_level,voltage,channel_util,air_util_tx,uptime_secs) VALUES (?,?,?,?,?,?,?)",
-                        (ts, from_id, dm.get('batteryLevel'), dm.get('voltage'),
-                         dm.get('channelUtilization'), dm.get('airUtilTx'), dm.get('uptimeSeconds')))
-                    print(f"[{ts}] 🔋 {get_name(from_id) if from_id else '?'}: {dm.get('batteryLevel')}% {dm.get('voltage')}V")
-                
                 env = decoded.get('telemetry', {}).get('environmentMetrics', {})
+                
+                telemetry_data = {}
+                
+                if dm.get('batteryLevel') is not None:
+                    telemetry_data['battery_level'] = dm.get('batteryLevel')
+                    telemetry_data['voltage'] = dm.get('voltage')
+                    telemetry_data['channel_utilization'] = dm.get('channelUtilization')
+                    telemetry_data['air_util_tx'] = dm.get('airUtilTx')
+                    telemetry_data['uptime_seconds'] = dm.get('uptimeSeconds')
+                    
+                    cur.execute("""
+                        INSERT INTO telemetry (
+                            ts, node_id, battery_level, voltage, channel_util, air_util_tx, uptime_secs,
+                            temperature, humidity, pressure, snr, rssi, hop_start, hop_limit
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        ts, from_id, 
+                        dm.get('batteryLevel'), dm.get('voltage'),
+                        dm.get('channelUtilization'), dm.get('airUtilTx'), dm.get('uptimeSeconds'),
+                        env.get('temperature'), env.get('relative_humidity'), env.get('barometric_pressure'),
+                        packet.get('rxSnr'), packet.get('rxRssi'),
+                        hop_start, hop_limit
+                    ))
+                    
+                    print(f"[{ts}] 🔋 {get_name(from_id) if from_id else '?'}: "
+                          f"{dm.get('batteryLevel')}%, {dm.get('voltage')}V")
+                    
+                    update_node_from_telemetry(from_id, telemetry_data)
+                
                 if env:
                     temp = env.get('temperature')
                     humidity = env.get('relative_humidity')
                     pressure = env.get('barometric_pressure')
                     if temp is not None or humidity is not None:
-                        print(f"[{ts}] 🌡️ {get_name(from_id) if from_id else '?'}: {temp}°C, {humidity}% влажн.")
-            elif DEBUG_PACKETS:
-                print(f"[{ts}] 🔋 Пропущена телеметрия от {get_name(from_id)} (статистика отключена)")
+                        print(f"[{ts}] 🌡️ {get_name(from_id) if from_id else '?'}: "
+                              f"{temp}°C, {humidity}% влажн., {pressure} hPa")
+                        
+                        update_node_from_telemetry(from_id, {
+                            'temperature': temp,
+                            'humidity': humidity,
+                            'pressure': pressure
+                        })
 
         elif portnum == 'NODEINFO_APP':
             user = decoded.get('user', {})
             
-            # Проверяем, новый ли это узел или изменилось ли имя
             with get_db() as cur:
-                existing = cur.execute("SELECT long_name FROM nodes WHERE node_id=?", (from_id,)).fetchone()
-                is_new = existing is None
+                existing = cur.execute("SELECT long_name, temp_name FROM nodes WHERE node_id=?", (from_id,)).fetchone()
                 old_name = existing[0] if existing else None
+                was_temp = existing[1] if existing and len(existing) > 1 else 1
             
             upsert_node(from_id, user)
             
-            if is_new:
-                print(f"[{ts}] 🆕 НОВАЯ НОДА: {user.get('longName')} [{user.get('hwModel')}]")
-            elif old_name and old_name != user.get('longName') and old_name != from_id:
-                print(f"[{ts}] ✏️ УЗЕЛ СМЕНИЛ ИМЯ: {old_name} → {user.get('longName')}")
+            with get_db() as cur:
+                updated = cur.execute("SELECT long_name, temp_name FROM nodes WHERE node_id=?", (from_id,)).fetchone()
+                current_name = updated[0] if updated else user.get('longName', from_id)
+                is_temp_now = updated[1] if updated and len(updated) > 1 else 0
             
-            # Принудительно обновляем запись в certificates
+            if not existing:
+                print(f"[{ts}] 🆕 НОВАЯ НОДА: {user.get('longName')} [{user.get('hwModel')}]")
+            elif was_temp == 1 and is_temp_now == 0:
+                print(f"[{ts}] 🆕 Узел получил реальное имя: {user.get('longName')} [{user.get('hwModel')}]")
+            elif old_name and old_name != user.get('longName') and old_name != from_id and current_name != from_id:
+                print(f"[{ts}] ✏️ ИЗМЕНЕНО ИМЯ УЗЛА: {old_name} → {user.get('longName')} ID: {from_id}")
+            
             public_key = user.get('publicKey', '')
-            firmware_version = decoded.get('firmwareVersion', '0.0.0')
+            # Версия прошивки не передаётся в NodeInfo. Для своей ноды её
+            # берём из DeviceMetadata (iface.metadata), для остальных —
+            # оставляем неизвестной, а не подставляем 0.0.0.
+            firmware_version = decoded.get('firmwareVersion') or None
             update_certificate(from_id, public_key, firmware_version)
             
             status = check_certificate_status(from_id, public_key, firmware_version)
             status_emoji = '🟢' if status == 'verified' else '🔴' if status == 'changed' else '🟡' if status == 'old_firmware' else '⚪'
             print(f"[{ts}] 👤 {user.get('longName')} [{user.get('hwModel')}] {status_emoji} PKI: {status}")
-            
-            try:
-                ws_module.notify_node_update({
-                    'node_id': from_id,
-                    'long_name': user.get('longName', ''),
-                    'short_name': user.get('shortName', ''),
-                    'hw_model': user.get('hwModel', ''),
-                    'role': user.get('role', 'CLIENT'),
-                    'last_seen': ts,
-                    'firmware_version': firmware_version
-                })
-            except:
-                pass
 
         elif portnum == 'LOCAL_STATS_APP':
             if should_collect_stats(from_id):
@@ -1240,8 +1801,7 @@ def onReceive(packet, interface):
                                                    num_packets_tx, num_packets_rx, num_packets_rx_bad, num_tx_relay)
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """, (
-                        ts,
-                        from_id,
+                        ts, from_id,
                         stats.get('num_online_nodes', 0),
                         stats.get('num_total_nodes', 0),
                         stats.get('num_packets_tx', 0),
@@ -1250,11 +1810,7 @@ def onReceive(packet, interface):
                         stats.get('num_tx_relay', 0)
                     ))
                     print(f"[{ts}] 📊 Статистика от {get_name(from_id) if from_id else '?'}: "
-                          f"TX={stats.get('num_packets_tx', 0)}, "
-                          f"RX={stats.get('num_packets_rx', 0)}, "
-                          f"Bad={stats.get('num_packets_rx_bad', 0)}, "
-                          f"Relay={stats.get('num_tx_relay', 0)}, "
-                          f"Online={stats.get('num_online_nodes', 0)}/{stats.get('num_total_nodes', 0)}")
+                          f"TX={stats.get('num_packets_tx', 0)}, RX={stats.get('num_packets_rx', 0)}")
                     
                     try:
                         ws_module.notify_stats_update({
@@ -1267,8 +1823,6 @@ def onReceive(packet, interface):
                         })
                     except:
                         pass
-            elif DEBUG_PACKETS:
-                print(f"[{ts}] 📊 Пропущена статистика от {get_name(from_id)} (статистика отключена)")
 
         elif portnum == 'ROUTING_APP' or portnum == 'TRACEROUTE_APP':
             trace_module.process_packet(packet, ts, from_id, to_id, decoded, cur)
@@ -1277,967 +1831,146 @@ def onReceive(packet, interface):
             from_name = get_name(from_id) if from_id else "?"
             print(f"[{ts}] 📦 {from_name} → {portnum}")
 
+
 def onConnection(interface, topic=pub.AUTO_TOPIC):
     with interface_lock:
         iface_ref[0] = interface
-    interface_ready.set()
     nodes = interface.nodes or {}
     with get_db() as cur:
         for nid, n in nodes.items():
+            if app_config.is_ignored_service_node(nid):
+                continue
             if n.get('user'): 
-                upsert_node(nid, n['user'])
+                existing = cur.execute("SELECT node_id, temp_name FROM nodes WHERE node_id=?", (nid,)).fetchone()
+                was_temp = existing[1] if existing and len(existing) > 1 else 1
+                
+                upsert_node(nid, n['user'], last_heard=n.get('lastHeard'))
+                
                 user = n.get('user', {})
+                heard_seen = last_heard_to_iso(n.get('lastHeard')) or now()
+                
+                if not existing:
+                    try:
+                        ws_module.notify_node_update({
+                            'node_id': nid,
+                            'long_name': user.get('longName', ''),
+                            'short_name': user.get('shortName', ''),
+                            'hw_model': user.get('hwModel', ''),
+                            'role': user.get('role', 'CLIENT'),
+                            'last_seen': heard_seen,
+                            'firmware_version': n.get('firmwareVersion'),
+                            'is_new': True
+                        })
+                    except Exception as e:
+                        pass
+                elif was_temp == 1:
+                    try:
+                        ws_module.notify_node_update({
+                            'node_id': nid,
+                            'long_name': user.get('longName', ''),
+                            'short_name': user.get('shortName', ''),
+                            'hw_model': user.get('hwModel', ''),
+                            'role': user.get('role', 'CLIENT'),
+                            'last_seen': heard_seen,
+                            'firmware_version': n.get('firmwareVersion'),
+                            'first_real_name': True
+                        })
+                    except Exception as e:
+                        pass
+                
                 public_key = user.get('publicKey', '')
-                firmware_version = n.get('firmwareVersion', '0.0.0')
+                firmware_version = n.get('firmwareVersion') or None
                 update_certificate(nid, public_key, firmware_version)
             else:
-                ensure_node_exists(nid)
-                # Также создаём запись в certificates, если её нет
+                ensure_node_exists(nid, last_heard=n.get('lastHeard'))
                 cur.execute("""
                     INSERT OR IGNORE INTO certificates (node_id, valid, status, public_key, first_seen, last_seen, key_changed)
                     VALUES (?, 0, 'none', NULL, ?, ?, 0)
                 """, (nid, now(), now()))
             
             pos = n.get('position', {})
-            if pos.get('latitude') and should_collect_stats(nid):
+            if (pos.get('latitude') is not None and pos.get('longitude') is not None
+                    and not (pos.get('latitude') == 0 and pos.get('longitude') == 0)
+                    and should_collect_stats(nid)):
                 cur.execute("INSERT OR IGNORE INTO positions (ts,node_id,latitude,longitude,altitude,source) VALUES (?,?,?,?,?,?)",
                     (now(), nid, pos['latitude'], pos.get('longitude',0),
                      pos.get('altitude',0), pos.get('locationSource','')))
+                update_node_from_position(nid, {
+                    'latitude': pos['latitude'],
+                    'longitude': pos.get('longitude', 0),
+                    'altitude': pos.get('altitude', 0)
+                })
+            
+            tele = n.get('telemetry', {})
+            if tele:
+                dm = tele.get('deviceMetrics', {})
+                env = tele.get('environmentMetrics', {})
+                telemetry_data = {}
+                if dm.get('batteryLevel') is not None:
+                    telemetry_data['battery_level'] = dm.get('batteryLevel')
+                    telemetry_data['voltage'] = dm.get('voltage')
+                    telemetry_data['channel_utilization'] = dm.get('channelUtilization')
+                    telemetry_data['air_util_tx'] = dm.get('airUtilTx')
+                if env.get('temperature') is not None:
+                    telemetry_data['temperature'] = env.get('temperature')
+                    telemetry_data['humidity'] = env.get('relative_humidity')
+                    telemetry_data['pressure'] = env.get('barometric_pressure')
+                if telemetry_data:
+                    update_node_from_telemetry(nid, telemetry_data)
+
+            db.commit()
     
     print("📻 Загрузка информации о каналах...")
     load_channels_from_interface(interface)
     channels_loaded.set()
-    
+
+    # Версия прошивки есть только у локального устройства — она приходит
+    # в DeviceMetadata (iface.metadata), а не в NodeInfo.
+    sync_my_firmware_version()
+    schedule_firmware_sync()
+
+    interface_ready.set()
+    try:
+        display_mirror.on_interface_ready()
+    except Exception as e:
+        print(f"⚠️ Зеркало экрана: {e}")
     print(f"✅ Подключено | узлов: {len(nodes)} | БД: {DB_NAME}")
     print(f"🌐 API слушает на порту {API_PORT}\n")
 
+
 def onDisconnect(interface, topic=pub.AUTO_TOPIC):
-    print(f"⚠️  Отключение от устройства, пытаемся переподключиться...")
+    print(f"⚠️ Отключение от устройства, пытаемся переподключиться...")
     interface_ready.clear()
+    try:
+        display_mirror.on_interface_lost()
+    except Exception:
+        pass
     with interface_lock:
         iface_ref[0] = None
 
-def get_health_status():
-    with interface_lock:
-        iface_ok = iface_ref[0] is not None
-    
-    db_ok = False
-    try:
-        with get_db() as cur:
-            cur.execute("SELECT 1")
-            db_ok = True
-    except:
-        pass
-    
-    status = 'ok' if iface_ok and db_ok else 'degraded'
-    
-    return {
-        'status': status,
-        'version': VERSION,
-        'uptime': time.time() - START_TIME,
-        'interface': iface_ok,
-        'database': db_ok,
-        'debug_packets': DEBUG_PACKETS,
-        'debug_outgoing': DEBUG_OUTGOING,
-        'timestamp': now()
-    }
-
-class ApiHandler(BaseHTTPRequestHandler):
-    def log_message(self, *a): pass
-
-    def _cors(self):
-        self.send_header('Access-Control-Allow-Origin', '*')
-        self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
-        self.send_header('Access-Control-Allow-Headers', 'Content-Type, Authorization')
-
-    def _json(self, data, code=200):
-        body = json.dumps(data, ensure_ascii=False, default=str).encode()
-        self.send_response(code)
-        self._cors()
-        self.send_header('Content-Type', 'application/json')
-        self.end_headers()
-        self.wfile.write(body)
-
-    def do_OPTIONS(self):
-        self.send_response(204)
-        self._cors()
-        self.end_headers()
-
-    @require_auth
-    def do_GET(self):
-        global DEBUG_PACKETS, DEBUG_OUTGOING
-        
-        if self.path == '/health':
-            return self._json(get_health_status())
-        
-        if self.path == '/ping':
-            return self._json({'status': 'ok', 'time': now()})
-        
-        if self.path == '/api/debug_status':
-            return self._json({
-                'debug_packets': DEBUG_PACKETS,
-                'debug_outgoing': DEBUG_OUTGOING,
-                'version': VERSION
-            })
-        
-        if self.path == '/nodes':
-            with get_db() as cur:
-                if cur is None:
-                    return self._json([])
-                
-                rows = cur.execute("""
-                    SELECT node_id, long_name, short_name, hw_model, role, last_seen,
-                           firmware_version, public_key
-                    FROM nodes 
-                    WHERE node_id IS NOT NULL AND node_id != ''
-                    ORDER BY last_seen DESC
-                """).fetchall()
-                
-                positions = {}
-                try:
-                    pos_rows = cur.execute("""
-                        SELECT node_id, latitude, longitude 
-                        FROM positions 
-                        WHERE node_id IN (SELECT DISTINCT node_id FROM positions)
-                        ORDER BY ts DESC
-                    """).fetchall()
-                    for row in pos_rows:
-                        if row[0] not in positions:
-                            positions[row[0]] = {'lat': row[1], 'lon': row[2]}
-                except:
-                    pass
-                
-                telemetry = {}
-                try:
-                    tele_rows = cur.execute("""
-                        SELECT node_id, battery_level, voltage 
-                        FROM telemetry 
-                        WHERE node_id IN (SELECT DISTINCT node_id FROM telemetry)
-                        ORDER BY ts DESC
-                    """).fetchall()
-                    for row in tele_rows:
-                        if row[0] not in telemetry:
-                            telemetry[row[0]] = {
-                                'batteryLevel': row[1],
-                                'voltage': row[2]
-                            }
-                except:
-                    pass
-                
-                result = []
-                for row in rows:
-                    node_data = {
-                        'id': row[0],
-                        'longName': row[1] or row[0],
-                        'shortName': row[2] or row[0][-4:],
-                        'hwModel': row[3] or '—',
-                        'role': row[4] or 'CLIENT',
-                        'lastSeen': row[5],
-                        'firmwareVersion': row[6] or '0.0.0',
-                        'publicKey': row[7] if len(row) > 7 else None
-                    }
-                    if row[0] in positions:
-                        node_data['latitude'] = positions[row[0]]['lat']
-                        node_data['longitude'] = positions[row[0]]['lon']
-                    if row[0] in telemetry:
-                        node_data['batteryLevel'] = telemetry[row[0]]['batteryLevel']
-                        node_data['voltage'] = telemetry[row[0]]['voltage']
-                    result.append(node_data)
-            
-            return self._json(result)
-
-        if self.path == '/me':
-            with interface_lock:
-                iface = iface_ref[0]
-            if iface and iface.myInfo:
-                my_id = '!' + format(iface.myInfo.my_node_num, 'x')
-                return self._json({'id': my_id})
-            return self._json({'id': 'me'})
-        
-        if self.path == '/api/certificates':
-            with interface_lock:
-                iface = iface_ref[0]
-            
-            if not iface:
-                return self._json({'error': 'radio not ready'}, 503)
-            
-            try:
-                certificates = get_certificates_from_interface(iface)
-                return self._json(certificates)
-            except Exception as e:
-                print(f"[ERROR] Get certificates error: {e}")
-                import traceback
-                traceback.print_exc()
-                return self._json({})
-
-        if self.path.startswith('/api/network_stats'):
-            parsed = urlparse(self.path)
-            params = parse_qs(parsed.query)
-            node_id = params.get('node_id', [None])[0]
-            limit = min(int(params.get('limit', [200])[0]), 500)
-            
-            with get_db() as cur:
-                if node_id:
-                    rows = cur.execute("""
-                        SELECT ts, node_id, num_online_nodes, num_total_nodes,
-                               num_packets_tx, num_packets_rx, num_packets_rx_bad, num_tx_relay
-                        FROM network_stats 
-                        WHERE node_id = ?
-                        ORDER BY ts DESC LIMIT ?
-                    """, (node_id, limit)).fetchall()
-                else:
-                    rows = cur.execute("""
-                        SELECT ts, node_id, num_online_nodes, num_total_nodes,
-                               num_packets_tx, num_packets_rx, num_packets_rx_bad, num_tx_relay
-                        FROM network_stats 
-                        ORDER BY ts DESC LIMIT ?
-                    """, (limit,)).fetchall()
-                
-                result = []
-                for row in rows:
-                    result.append({
-                        'ts': row[0],
-                        'node_id': row[1],
-                        'num_online_nodes': row[2],
-                        'num_total_nodes': row[3],
-                        'num_packets_tx': row[4],
-                        'num_packets_rx': row[5],
-                        'num_packets_rx_bad': row[6],
-                        'num_tx_relay': row[7]
-                    })
-            return self._json(result)
-
-        if self.path.startswith('/api/messages/channel'):
-            parsed = urlparse(self.path)
-            params = parse_qs(parsed.query)
-            channel = params.get('channel', [None])[0]
-            limit = min(int(params.get('limit', [100])[0]), 500)
-            
-            if channel is None:
-                return self._json({'error': 'channel required'}, 400)
-            
-            with get_db() as cur:
-                rows = cur.execute("""
-                    SELECT id, ts, from_id, to_id, text, outgoing, hops_away, channel
-                    FROM messages 
-                    WHERE channel = ?
-                    ORDER BY ts DESC LIMIT ?
-                """, (int(channel), limit)).fetchall()
-                
-                result = []
-                for row in rows:
-                    msg = {
-                        'id': row[0],
-                        'ts': row[1],
-                        'from_id': row[2],
-                        'to_id': row[3],
-                        'text': row[4],
-                        'outgoing': row[5],
-                        'hops_away': row[6],
-                        'channel': row[7]
-                    }
-                    result.append(msg)
-            
-            return self._json(list(reversed(result)))
-
-        if self.path == '/traceroutes' or self.path.startswith('/traceroutes?'):
-            parsed = urlparse(self.path)
-            params = parse_qs(parsed.query)
-            dest = params.get('dest', [None])[0]
-            limit = min(int(params.get('limit', [50])[0]), 200)
-            
-            with get_db() as cur:
-                if dest:
-                    rows = cur.execute("""
-                        SELECT * FROM traceroutes 
-                        WHERE to_id=? OR from_id=?
-                        ORDER BY ts DESC LIMIT ?
-                    """, (dest, dest, limit)).fetchall()
-                else:
-                    rows = cur.execute("""
-                        SELECT * FROM traceroutes 
-                        ORDER BY ts DESC LIMIT ?
-                    """, (limit,)).fetchall()
-                
-                result = []
-                for row in rows:
-                    route = row[4]
-                    if isinstance(route, str):
-                        try:
-                            route = json.loads(route)
-                        except:
-                            pass
-                    
-                    result.append({
-                        'id': row[0],
-                        'ts': row[1],
-                        'from_id': row[2],
-                        'to_id': row[3],
-                        'route': route,
-                        'hops': row[5],
-                        'success': row[6] if len(row) > 6 else 1
-                    })
-            return self._json(result)
-
-        if self.path == '/myconfig':
-            with interface_lock:
-                iface = iface_ref[0]
-            if not iface or not iface.myInfo:
-                return self._json({'error': 'radio not ready'}, 503)
-            
-            try:
-                my_id = '!' + format(iface.myInfo.my_node_num, 'x')
-                
-                config_data = {
-                    'owner': {
-                        'long_name': getattr(iface.myInfo, 'long_name', 'Unknown'),
-                        'short_name': getattr(iface.myInfo, 'short_name', 'Unknown')
-                    },
-                    'device': {
-                        'model': 'Unknown',
-                        'role': 'CLIENT'
-                    },
-                    'region': None,
-                    'location': {
-                        'latitude': None,
-                        'longitude': None,
-                        'altitude': None
-                    },
-                    'power': {
-                        'battery_level': None,
-                        'voltage': None
-                    }
-                }
-                
-                node_info = iface.nodes.get(my_id, {})
-                if node_info:
-                    config_data['device']['model'] = node_info.get('hwModel', 'Unknown')
-                    config_data['device']['role'] = node_info.get('role', 'CLIENT')
-                    if node_info.get('user'):
-                        config_data['owner']['long_name'] = node_info['user'].get('longName', config_data['owner']['long_name'])
-                        config_data['owner']['short_name'] = node_info['user'].get('shortName', config_data['owner']['short_name'])
-                
-                with get_db() as cur:
-                    try:
-                        pos = cur.execute("""
-                            SELECT latitude, longitude, altitude 
-                            FROM positions 
-                            WHERE node_id=? 
-                            ORDER BY ts DESC LIMIT 1
-                        """, (my_id,)).fetchone()
-                        if pos:
-                            config_data['location']['latitude'] = pos[0]
-                            config_data['location']['longitude'] = pos[1]
-                            config_data['location']['altitude'] = pos[2]
-                    except:
-                        pass
-                    
-                    try:
-                        tele = cur.execute("""
-                            SELECT battery_level, voltage 
-                            FROM telemetry 
-                            WHERE node_id=? 
-                            ORDER BY ts DESC LIMIT 1
-                        """, (my_id,)).fetchone()
-                        if tele:
-                            config_data['power']['battery_level'] = tele[0]
-                            config_data['power']['voltage'] = tele[1]
-                    except:
-                        pass
-                
-                return self._json(config_data)
-                
-            except Exception as e:
-                print(f"[ERROR] Get config error: {e}")
-                import traceback
-                traceback.print_exc()
-                return self._json({'error': str(e)}, 500)
-
-        if self.path == '/lora_config':
-            with interface_lock:
-                iface = iface_ref[0]
-            if not iface or not iface.myInfo:
-                return self._json({'error': 'radio not ready'}, 503)
-            
-            try:
-                lora_config = {}
-                
-                if hasattr(iface.localNode, 'localConfig') and iface.localNode.localConfig:
-                    try:
-                        if hasattr(iface.localNode.localConfig, 'lora'):
-                            lora = iface.localNode.localConfig.lora
-                            if lora:
-                                lora_config = {
-                                    'region': str(lora.region) if hasattr(lora, 'region') else 'UNSET',
-                                    'modem_preset': str(lora.modem_preset) if hasattr(lora, 'modem_preset') else 'LONG_FAST',
-                                    'hop_limit': getattr(lora, 'hop_limit', 3),
-                                    'tx_power': getattr(lora, 'tx_power', 0),
-                                    'bandwidth': getattr(lora, 'bandwidth', 0),
-                                    'spread_factor': getattr(lora, 'spread_factor', 0),
-                                    'coding_rate': getattr(lora, 'coding_rate', 0),
-                                    'frequency_offset': getattr(lora, 'frequency_offset', 0),
-                                    'tx_enabled': getattr(lora, 'tx_enabled', True),
-                                    'override_frequency': getattr(lora, 'override_frequency', 0)
-                                }
-                    except Exception as e:
-                        print(f"[DEBUG] Error reading localConfig.lora: {e}")
-                
-                if not lora_config and hasattr(iface, 'radioConfig') and iface.radioConfig:
-                    try:
-                        if hasattr(iface.radioConfig, 'preferences'):
-                            prefs = iface.radioConfig.preferences
-                            if prefs:
-                                lora_config = {
-                                    'region': str(prefs.region) if hasattr(prefs, 'region') else 'UNSET',
-                                    'modem_preset': str(prefs.modem_preset) if hasattr(prefs, 'modem_preset') else 'LONG_FAST',
-                                    'hop_limit': getattr(prefs, 'hop_limit', 3),
-                                    'tx_power': getattr(prefs, 'tx_power', 0),
-                                    'tx_enabled': getattr(prefs, 'is_tx_enabled', True)
-                                }
-                    except Exception as e:
-                        print(f"[DEBUG] Error reading radioConfig: {e}")
-                
-                return self._json(lora_config if lora_config else {'info': 'no lora config available'})
-                
-            except Exception as e:
-                print(f"[ERROR] Get LoRa config error: {e}")
-                import traceback
-                traceback.print_exc()
-                return self._json({'error': str(e)}, 500)
-
-        if self.path == '/channels':
-            try:
-                channels_data = get_channels_from_db()
-                
-                primary_channel = None
-                for ch in channels_data:
-                    if ch['role'] == 'PRIMARY' or ch['index'] == 0:
-                        primary_channel = ch
-                        break
-                
-                return self._json({
-                    'channels': channels_data,
-                    'primary_channel': primary_channel,
-                    'count': len(channels_data),
-                    'cached_at': channels_data[0]['ts'] if channels_data else None
-                })
-                
-            except Exception as e:
-                print(f"[ERROR] Get channels error: {e}")
-                import traceback
-                traceback.print_exc()
-                return self._json({'error': str(e)}, 500)
-
-        if self.path == '/channels/refresh':
-            with interface_lock:
-                iface = iface_ref[0]
-            if not iface or not iface.myInfo:
-                return self._json({'error': 'radio not ready'}, 503)
-            
-            try:
-                channels_data = load_channels_from_interface(iface)
-                return self._json({
-                    'ok': True,
-                    'channels': channels_data,
-                    'count': len(channels_data)
-                })
-            except Exception as e:
-                print(f"[ERROR] Refresh channels error: {e}")
-                return self._json({'error': str(e)}, 500)
-
-        if self.path == '/api/bot/config':
-            return self._json(bot.get_bot_config())
-
-        self._json({'error': 'not found'}, 404)
-
-    @require_auth
-    def do_POST(self):
-        global DEBUG_PACKETS, DEBUG_OUTGOING
-        
-        # --- ОТПРАВКА СООБЩЕНИЙ ---
-        if self.path == '/send':
-            length = int(self.headers.get('Content-Length', 0))
-            body = json.loads(self.rfile.read(length))
-            text = body.get('text', '').strip()
-            dest = body.get('dest', '').strip()
-
-            if not text:
-                return self._json({'ok': False, 'error': 'empty'}, 400)
-
-            with interface_lock:
-                iface = iface_ref[0]
-            if not iface:
-                return self._json({'ok': False, 'error': 'radio offline'}, 503)
-
-            try:
-                # Определяем тип получателя
-                is_channel = dest.startswith('#')
-                is_private = dest.startswith('!')
-                
-                BROADCAST_ADDR = 0xFFFFFFFF
-                
-                if is_channel:
-                    channel_num = int(dest[1:])
-                    print(f"[DEBUG] Отправка в канал #{channel_num}, текст: {text[:50]}...")
-                    
-                    sent = False
-                    
-                    if hasattr(iface, 'sendText'):
-                        try:
-                            iface.sendText(text, destinationId=BROADCAST_ADDR, channelIndex=channel_num)
-                            print(f"[{now()}] 📤 → Приватный канал #{channel_num} (sendText): {text[:50]}...")
-                            sent = True
-                        except TypeError as e:
-                            print(f"[DEBUG] sendText with channelIndex failed: {e}")
-                        except Exception as e:
-                            print(f"[DEBUG] sendText error: {e}")
-                    
-                    if not sent and hasattr(iface, 'sendData'):
-                        try:
-                            iface.sendData(
-                                text.encode('utf-8'),
-                                destinationId=BROADCAST_ADDR,
-                                channelIndex=channel_num
-                            )
-                            print(f"[{now()}] 📤 → Приватный канал #{channel_num} (sendData): {text[:50]}...")
-                            sent = True
-                        except Exception as e:
-                            print(f"[DEBUG] sendData error: {e}")
-                    
-                    if not sent:
-                        iface.sendText(text)
-                        print(f"[{now()}] 📤 → Приватный канал #{channel_num} (broadcast fallback): {text[:50]}...")
-                    
-                elif is_private:
-                    try:
-                        iface.sendText(text, destinationId=dest)
-                        print(f"[{now()}] 📤 → Личное сообщение {dest}: {text[:50]}...")
-                    except Exception as e:
-                        print(f"[ERROR] Send to node error: {e}")
-                        return self._json({'ok': False, 'error': f'Send to node failed: {str(e)}'}, 500)
-                else:
-                    try:
-                        iface.sendText(text)
-                        print(f"[{now()}] 📤 → Broadcast: {text[:50]}...")
-                    except Exception as e:
-                        print(f"[ERROR] Send broadcast error: {e}")
-                        return self._json({'ok': False, 'error': f'Broadcast failed: {str(e)}'}, 500)
-
-                # Сохраняем сообщение в БД
-                ts = now()
-                my_id = '!' + format(iface.myInfo.my_node_num, 'x') if iface.myInfo else 'me'
-                
-                with get_db() as cur:
-                    if is_channel:
-                        channel_num = int(dest[1:])
-                        to_id = f"#{channel_num}"
-                        cur.execute("""INSERT INTO messages (ts,from_id,to_id,text,outgoing,hops_away,channel) 
-                            VALUES (?,?,?,?,?,?,?)""",
-                            (ts, my_id, to_id, text, 1, 0, channel_num))
-                    elif is_private:
-                        cur.execute("""INSERT INTO messages (ts,from_id,to_id,text,outgoing,hops_away,channel) 
-                            VALUES (?,?,?,?,?,?,?)""",
-                            (ts, my_id, dest, text, 1, 0, 0))
-                    else:
-                        cur.execute("""INSERT INTO messages (ts,from_id,to_id,text,outgoing,hops_away,channel) 
-                            VALUES (?,?,?,?,?,?,?)""",
-                            (ts, my_id, 'broadcast', text, 1, 0, 0))
-                
-                return self._json({'ok': True})
-                
-            except Exception as e:
-                print(f"[ERROR] Send error: {e}")
-                import traceback
-                traceback.print_exc()
-                return self._json({'ok': False, 'error': str(e)}, 500)
-
-        if self.path == '/traceroute':
-            length = int(self.headers.get('Content-Length', 0))
-            body = json.loads(self.rfile.read(length))
-            dest = body.get('dest', '').strip()
-
-            if not dest:
-                return self._json({'ok': False, 'error': 'no destination'}, 400)
-
-            with interface_lock:
-                iface = iface_ref[0]
-            if not iface:
-                return self._json({'ok': False, 'error': 'radio offline'}, 503)
-
-            try:
-                debug_print_outgoing_traceroute(dest)
-                
-                result = trace_module.send_traceroute_request(iface, dest)
-                
-                ts = now()
-                my_id = '!' + format(iface.myInfo.my_node_num, 'x') if iface.myInfo else 'me'
-                
-                with get_db() as cur:
-                    cur.execute("""INSERT INTO traceroutes (ts, from_id, to_id, route, hops, success)
-                        VALUES (?, ?, ?, ?, ?, ?)""",
-                        (ts, my_id, dest, json.dumps([]), 0, 0))
-                
-                print(f"[{ts}] 🔍 Запрос traceroute к {dest}")
-                return self._json({'ok': result, 'message': 'traceroute sent (async)'})
-                
-            except Exception as e:
-                import traceback
-                print("[ERROR] Ошибка при отправке traceroute:")
-                traceback.print_exc()
-                return self._json({'ok': False, 'error': str(e)}, 500)
-
-        if self.path == '/api/mark_read':
-            length = int(self.headers.get('Content-Length', 0))
-            body = json.loads(self.rfile.read(length))
-            node_id = body.get('node_id', '')
-            
-            if node_id:
-                current_time = datetime.now().isoformat(timespec='seconds')
-                with get_db() as cur:
-                    cur.execute("""
-                        INSERT OR REPLACE INTO last_read (node_id, last_read_time)
-                        VALUES (?, ?)
-                    """, (node_id, current_time))
-                return self._json({'ok': True})
-            else:
-                return self._json({'ok': False, 'error': 'no node_id'}, 400)
-
-        if self.path == '/api/clear_chat_by_dest':
-            length = int(self.headers.get('Content-Length', 0))
-            body = json.loads(self.rfile.read(length))
-            dest = body.get('dest', 'broadcast')
-            keep_days = body.get('keep_days', 0)
-            
-            try:
-                with get_db() as cur:
-                    deleted_messages = 0
-                    reset_bot_needed = False
-                    
-                    if dest == 'broadcast':
-                        if keep_days > 0:
-                            cur.execute("""
-                                DELETE FROM messages 
-                                WHERE (to_id IN ('broadcast', '^all', '') OR to_id IS NULL)
-                                  AND (channel = 0 OR channel IS NULL)
-                                  AND ts < datetime('now', ?)
-                            """, (f'-{keep_days} days',))
-                        else:
-                            cur.execute("""
-                                DELETE FROM messages 
-                                WHERE (to_id IN ('broadcast', '^all', '') OR to_id IS NULL)
-                                  AND (channel = 0 OR channel IS NULL)
-                            """)
-                        deleted_messages = cur.rowcount
-                        reset_bot_needed = True
-                        print(f"[{now()}] 🧹 Очистка Broadcast чата, удалено {deleted_messages} сообщений")
-                        
-                    elif dest.startswith('channel_'):
-                        channel_idx = int(dest.split('_')[1])
-                        if keep_days > 0:
-                            cur.execute("""
-                                DELETE FROM messages 
-                                WHERE channel = ? AND ts < datetime('now', ?)
-                            """, (channel_idx, f'-{keep_days} days'))
-                        else:
-                            cur.execute("DELETE FROM messages WHERE channel = ?", (channel_idx,))
-                        deleted_messages = cur.rowcount
-                        print(f"[{now()}] 🧹 Очистка канала #{channel_idx}, удалено {deleted_messages} сообщений")
-                        
-                    else:
-                        if keep_days > 0:
-                            cur.execute("""
-                                DELETE FROM messages 
-                                WHERE (from_id = ? OR to_id = ?)
-                                  AND (channel = 0 OR channel IS NULL)
-                                  AND ts < datetime('now', ?)
-                            """, (dest, dest, f'-{keep_days} days'))
-                        else:
-                            cur.execute("""
-                                DELETE FROM messages 
-                                WHERE (from_id = ? OR to_id = ?)
-                                  AND (channel = 0 OR channel IS NULL)
-                            """, (dest, dest))
-                        deleted_messages = cur.rowcount
-                        print(f"[{now()}] 🧹 Очистка личного чата с {dest}, удалено {deleted_messages} сообщений")
-                    
-                    # Сбрасываем состояние бота ТОЛЬКО для broadcast чата
-                    if reset_bot_needed:
-                        try:
-                            bot.reset_bot_state("broadcast")
-                            print(f"[{now()}] 🤖 Состояние бота сброшено (broadcast_last_id=0)")
-                        except Exception as e:
-                            print(f"[{now()}] ⚠️ Ошибка сброса состояния бота: {e}")
-                    
-                    try:
-                        ws_module.notify_chat_cleared(dest, deleted_messages)
-                    except:
-                        pass
-                    
-                    return self._json({
-                        'ok': True,
-                        'deleted_messages': deleted_messages,
-                        'dest': dest,
-                        'message': f'Очищено {deleted_messages} сообщений'
-                    })
-                    
-            except Exception as e:
-                print(f"[ERROR] Clear chat error: {e}")
-                import traceback
-                traceback.print_exc()
-                return self._json({'ok': False, 'error': str(e)}, 500)
-
-        if self.path == '/api/clear_chat':
-            length = int(self.headers.get('Content-Length', 0))
-            body = json.loads(self.rfile.read(length)) if length > 0 else {}
-            keep_days = body.get('keep_days', 0)
-            
-            try:
-                with get_db() as cur:
-                    if keep_days > 0:
-                        cur.execute("""
-                            DELETE FROM messages 
-                            WHERE ts < datetime('now', ?)
-                        """, (f'-{keep_days} days',))
-                        messages_deleted = cur.rowcount
-                        
-                        cur.execute("""
-                            DELETE FROM packets 
-                            WHERE ts < datetime('now', ?)
-                        """, (f'-{keep_days} days',))
-                        packets_deleted = cur.rowcount
-                    else:
-                        cur.execute("DELETE FROM messages")
-                        messages_deleted = cur.rowcount
-                        
-                        cur.execute("DELETE FROM packets")
-                        packets_deleted = cur.rowcount
-                    
-                    print(f"[{now()}] 🗑️ Полная очистка чата: удалено сообщений={messages_deleted}, пакетов={packets_deleted}")
-                    
-                    # При полной очистке сбрасываем состояние бота
-                    try:
-                        bot.reset_bot_state("all")
-                        print(f"[{now()}] 🤖 Состояние бота полностью сброшено")
-                    except Exception as e:
-                        print(f"[{now()}] ⚠️ Ошибка сброса состояния бота: {e}")
-                    
-                    try:
-                        ws_module.notify_chat_cleared('all', messages_deleted)
-                    except:
-                        pass
-                    
-                    return self._json({
-                        'ok': True,
-                        'deleted_messages': messages_deleted,
-                        'deleted_packets': packets_deleted,
-                        'message': f'Очищено {messages_deleted} сообщений и {packets_deleted} пакетов'
-                    })
-                    
-            except Exception as e:
-                print(f"[ERROR] Clear all chat error: {e}")
-                return self._json({'ok': False, 'error': str(e)}, 500)
-
-        if self.path == '/api/clear_traceroutes':
-            try:
-                with get_db() as cur:
-                    deleted = trace_module.clear_traceroutes(cur)
-                print(f"[{now()}] 🗑️ Данные traceroute очищены (удалено {deleted} записей)")
-                return self._json({'ok': True, 'deleted': deleted})
-            except Exception as e:
-                print(f"[ERROR] Clear traceroutes error: {e}")
-                return self._json({'ok': False, 'error': str(e)}, 500)
-
-        if self.path == '/api/nodes/delete':
-            length = int(self.headers.get('Content-Length', 0))
-            body = json.loads(self.rfile.read(length))
-            node_ids = body.get('node_ids', [])
-            
-            if not node_ids:
-                return self._json({'ok': False, 'error': 'no node_ids'}, 400)
-            
-            try:
-                with get_db() as cur:
-                    placeholders = ','.join('?' * len(node_ids))
-                    
-                    cur.execute(f"DELETE FROM messages WHERE from_id IN ({placeholders}) OR to_id IN ({placeholders})", 
-                               node_ids + node_ids)
-                    messages_deleted = cur.rowcount
-                    
-                    cur.execute(f"DELETE FROM packets WHERE from_id IN ({placeholders}) OR to_id IN ({placeholders})", 
-                               node_ids + node_ids)
-                    packets_deleted = cur.rowcount
-                    
-                    cur.execute(f"DELETE FROM positions WHERE node_id IN ({placeholders})", node_ids)
-                    positions_deleted = cur.rowcount
-                    
-                    cur.execute(f"DELETE FROM telemetry WHERE node_id IN ({placeholders})", node_ids)
-                    telemetry_deleted = cur.rowcount
-                    
-                    cur.execute(f"DELETE FROM traceroutes WHERE from_id IN ({placeholders}) OR to_id IN ({placeholders})", 
-                               node_ids + node_ids)
-                    traceroutes_deleted = cur.rowcount
-                    
-                    cur.execute(f"DELETE FROM certificates WHERE node_id IN ({placeholders})", node_ids)
-                    certificates_deleted = cur.rowcount
-                    
-                    cur.execute(f"DELETE FROM network_stats WHERE node_id IN ({placeholders})", node_ids)
-                    stats_deleted = cur.rowcount
-                    
-                    cur.execute(f"DELETE FROM last_read WHERE node_id IN ({placeholders})", node_ids)
-                    last_read_deleted = cur.rowcount
-                    
-                    cur.execute(f"DELETE FROM nodes WHERE node_id IN ({placeholders})", node_ids)
-                    nodes_deleted = cur.rowcount
-                    
-                    for node_id in node_ids:
-                        try:
-                            ws_module.notify_node_deleted(node_id)
-                        except:
-                            pass
-                
-                print(f"[{now()}] 🗑️ Удалены узлы: {node_ids}")
-                return self._json({
-                    'ok': True,
-                    'deleted_count': nodes_deleted,
-                    'details': {
-                        'nodes': nodes_deleted,
-                        'messages': messages_deleted,
-                        'packets': packets_deleted,
-                        'positions': positions_deleted,
-                        'telemetry': telemetry_deleted,
-                        'traceroutes': traceroutes_deleted,
-                        'certificates': certificates_deleted,
-                        'network_stats': stats_deleted,
-                        'last_read': last_read_deleted
-                    }
-                })
-            except Exception as e:
-                print(f"[ERROR] Delete nodes error: {e}")
-                return self._json({'ok': False, 'error': str(e)}, 500)
-
-        # --- API для управления ботом ---
-        # ВСЕ ЭНДПОИНТЫ БОТА С ЯВНОЙ ОТПРАВКОЙ JSON ОТВЕТА
-        
-        if self.path == '/api/bot/toggle':
-            length = int(self.headers.get('Content-Length', 0))
-            body = json.loads(self.rfile.read(length))
-            enabled = body.get('enabled', True)
-            result = bot.toggle_bot(enabled)
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps(result).encode())
-            return
-
-        if self.path == '/api/bot/rule/toggle':
-            length = int(self.headers.get('Content-Length', 0))
-            body = json.loads(self.rfile.read(length))
-            rule_name = body.get('rule', '')
-            enabled = body.get('enabled', True)
-            if rule_name:
-                result = bot.toggle_rule(rule_name, enabled)
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps(result).encode())
-                return
-            else:
-                self.send_response(400)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(json.dumps({'ok': False, 'error': 'no rule name'}).encode())
-                return
-
-        if self.path == '/api/bot/broadcast/toggle':
-            length = int(self.headers.get('Content-Length', 0))
-            body = json.loads(self.rfile.read(length))
-            enabled = body.get('enabled', True)
-            result = bot.toggle_broadcast(enabled)
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps(result).encode())
-            return
-
-        if self.path == '/api/bot/channels/toggle':
-            length = int(self.headers.get('Content-Length', 0))
-            body = json.loads(self.rfile.read(length))
-            enabled = body.get('enabled', True)
-            result = bot.toggle_channels(enabled)
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps(result).encode())
-            return
-
-        if self.path == '/api/bot/private/toggle':
-            length = int(self.headers.get('Content-Length', 0))
-            body = json.loads(self.rfile.read(length))
-            enabled = body.get('enabled', True)
-            result = bot.toggle_private(enabled)
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps(result).encode())
-            return
-
-        if self.path == '/api/bot/reset':
-            length = int(self.headers.get('Content-Length', 0))
-            body = json.loads(self.rfile.read(length))
-            chat_type = body.get('chat_type', 'broadcast')
-            chat_id = body.get('chat_id', None)
-            
-            if chat_type == 'all':
-                result = bot.reset_bot_state('all')
-            elif chat_type == 'broadcast':
-                result = bot.reset_bot_state('broadcast')
-            elif chat_type == 'channels':
-                state = bot.load_bot_state()
-                state['channels'] = {}
-                bot.save_bot_state(state)
-                result = {'ok': True}
-            elif chat_type == 'private':
-                state = bot.load_bot_state()
-                state['private'] = {}
-                bot.save_bot_state(state)
-                result = {'ok': True}
-            else:
-                result = {'ok': False, 'error': 'unknown chat_type'}
-            
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps(result).encode())
-            return
-
-        self._json({'error': 'not found'}, 404)
-
-def run_api():
-    server = ThreadingHTTPServer(('0.0.0.0', API_PORT), ApiHandler)
-    print(f"🌐 API коллектора слушает на 0.0.0.0:{API_PORT}")
-    if ENABLE_AUTH:
-        print(f"🔐 Аутентификация включена. Используйте заголовок: Authorization: Bearer {API_KEY}")
-    else:
-        print(f"⚠️ Аутентификация выключена - небезопасно для production!")
-    server.serve_forever()
 
 def close_interface_safe():
     global current_interface
     with interface_lock:
-        if current_interface:
-            try:
-                print("  Закрытие старого интерфейса...")
-                current_interface.close()
-            except:
-                pass
-            current_interface = None
-            iface_ref[0] = None
-    time.sleep(2)
+        old_interface = current_interface
+        current_interface = None
+        iface_ref[0] = None
+    if old_interface:
+        try:
+            print("  Закрытие старого интерфейса...")
+            old_interface.close()
+        except Exception as e:
+            print(f"  Ошибка при закрытии интерфейса: {e}")
+    time.sleep(0.5)
+
 
 def connect_to_device():
     retry_count = 0
-    while running:
+    current_delay = INITIAL_RECONNECT_DELAY
+    
+    while graceful.running:
         try:
+            interface_ready.clear()
             close_interface_safe()
             
             if MODE == 'usb':
@@ -2253,9 +1986,12 @@ def connect_to_device():
             
             if interface_ready.wait(timeout=30):
                 print("✅ Устройство подключено и готово")
+                retry_count = 0
+                current_delay = INITIAL_RECONNECT_DELAY
                 return interface
             else:
                 print("❌ Таймаут ожидания подключения")
+                interface_ready.clear()
                 close_interface_safe()
                 
         except Exception as e:
@@ -2263,64 +1999,516 @@ def connect_to_device():
             close_interface_safe()
         
         retry_count += 1
-        if running:
-            print(f"Повторная попытка через 5 секунд...")
-            time.sleep(5)
+        current_delay = min(current_delay * RECONNECT_BACKOFF_MULTIPLIER, MAX_RECONNECT_DELAY)
+        
+        if graceful.running:
+            print(f"Повторная попытка через {current_delay} секунд...")
+            if graceful.shutdown_event.wait(current_delay):
+                print("Завершение по запросу...")
+                break
+            time.sleep(0)
     
     return None
 
-def signal_handler(sig, frame):
-    global running
-    print("\n⏹ Получен сигнал остановки...")
-    running = False
-    close_interface_safe()
-    if db:
-        db.close()
-    sys.exit(0)
 
-signal.signal(signal.SIGINT, signal_handler)
-signal.signal(signal.SIGTERM, signal_handler)
+def _normalize_firmware_version(version):
+    """0.0.0 / пустая строка означают «версия неизвестна», а не старую прошивку."""
+    if not version:
+        return None
+    version = str(version).strip()
+    if version in ('', '0.0.0', '0.0.0.0', 'unknown'):
+        return None
+    return version
 
-pub.subscribe(onReceive,    "meshtastic.receive")
-pub.subscribe(onConnection, "meshtastic.connection.established")
-pub.subscribe(onDisconnect, "meshtastic.connection.lost")
 
-trace_module.init_traceroute(
-    db_instance=db,
-    db_lock_instance=db_lock,
-    iface_ref_instance=iface_ref,
-    interface_lock_instance=interface_lock,
-    get_name_function=get_name,
-    websocket_instance=ws_module,
-    debug_packets=DEBUG_PACKETS
-)
-print("🔍 Traceroute модуль интегрирован")
+def get_interface_firmware_version():
+    """Версия прошивки локального устройства из DeviceMetadata."""
+    with interface_lock:
+        iface = iface_ref[0]
+    if not iface:
+        return None
+    metadata = getattr(iface, 'metadata', None)
+    if metadata is None:
+        return None
+    version = getattr(metadata, 'firmware_version', None)
+    if not version and isinstance(metadata, dict):
+        version = metadata.get('firmwareVersion') or metadata.get('firmware_version')
+    return _normalize_firmware_version(version)
 
-threading.Thread(target=run_api, daemon=True).start()
 
-try:
-    ws_module.init_websocket(WEBSOCKET_PORT, ENABLE_AUTH, API_KEY)
-    ws_module.start()
-    print(f"🔌 WebSocket сервер запущен на порту {WEBSOCKET_PORT}")
-except Exception as e:
-    print(f"⚠️ WebSocket сервер не запущен: {e}")
+_last_fw_sync = None
 
-try:
-    while running:
-        interface = connect_to_device()
-        if interface is None:
-            continue
+
+def sync_my_firmware_version(force=False):
+    """Записывает версию прошивки своей ноды и обновляет её PKI-статус."""
+    global _last_fw_sync
+    my_id = get_my_id()
+    version = get_interface_firmware_version()
+    if not my_id or not version:
+        return False
+    if not force and _last_fw_sync == (my_id, version):
+        return True
+
+    with get_db() as cur:
+        row = cur.execute(
+            "SELECT firmware_version, public_key FROM nodes WHERE node_id=?",
+            (my_id,)
+        ).fetchone()
+        cert = cur.execute(
+            "SELECT public_key FROM certificates WHERE node_id=?", (my_id,)
+        ).fetchone()
+
+    if not row:
+        ensure_node_exists(my_id)
+        with get_db() as cur:
+            row = cur.execute(
+                "SELECT firmware_version, public_key FROM nodes WHERE node_id=?",
+                (my_id,)
+            ).fetchone()
+            cert = cur.execute(
+                "SELECT public_key FROM certificates WHERE node_id=?", (my_id,)
+            ).fetchone()
+
+    old_version = row[0] if row else None
+    public_key = (row[1] if row else '') or (cert[0] if cert else '') or ''
+    update_certificate(my_id, public_key, version)
+    _last_fw_sync = (my_id, version)
+    if old_version != version:
+        print(f"[{now()}] 🔧 Прошивка своей ноды: {version}")
+    return True
+
+
+def schedule_firmware_sync():
+    """DeviceMetadata может прийти чуть позже события connection.established."""
+    def worker():
+        for _ in range(30):
+            if not running:
+                return
+            if sync_my_firmware_version():
+                return
+            time.sleep(2)
+
+    threading.Thread(target=worker, daemon=True, name="FirmwareSync").start()
+
+
+def check_certificate_status(node_id, public_key, firmware_version=None):
+    version = _normalize_firmware_version(firmware_version)
+    if version:
+        try:
+            ver_parts = version.split('.')
+            major = int(ver_parts[0]) if len(ver_parts) > 0 else 0
+            minor = int(ver_parts[1]) if len(ver_parts) > 1 else 1
+            if major < 2 or (major == 2 and minor < 5):
+                return 'old_firmware'
+        except (TypeError, ValueError):
+            pass
+
+    if not public_key or len(public_key) == 0:
+        return 'none'
+
+    with get_db() as cur:
+        existing = cur.execute(
+            "SELECT public_key, key_changed FROM certificates WHERE node_id=?",
+            (node_id,)
+        ).fetchone()
+
+        if existing and existing[0]:
+            old_key = existing[0]
+            if old_key and old_key != public_key:
+                return 'changed'
+
+    return 'verified'
+
+
+def update_certificate(node_id, public_key, firmware_version=None):
+    if not node_id:
+        return
+
+    firmware_version = _normalize_firmware_version(firmware_version)
+
+    with get_db() as cur:
+        cur.execute("""
+            INSERT OR IGNORE INTO certificates (node_id, valid, status, public_key, first_seen, last_seen, key_changed)
+            VALUES (?, 0, 'none', NULL, ?, ?, 0)
+        """, (node_id, now(), now()))
+
+        existing = cur.execute(
+            "SELECT public_key, first_seen FROM certificates WHERE node_id=?",
+            (node_id,)
+        ).fetchone()
+
+        # Не затираем известный публичный ключ пустым значением (например,
+        # когда NODEINFO пришёл без ключа, а версия — из DeviceMetadata).
+        if not public_key and existing and existing[0]:
+            public_key = existing[0]
+
+        status = check_certificate_status(node_id, public_key, firmware_version)
+
+        key_changed = 0
+        first_seen = now()
+
+        if existing:
+            if existing[0] and public_key and existing[0] != public_key:
+                key_changed = 1
+            if existing[1]:
+                first_seen = existing[1]
+
+        cur.execute("""
+            INSERT OR REPLACE INTO certificates (node_id, valid, status, public_key, first_seen, last_seen, key_changed)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (
+            node_id,
+            1 if status == 'verified' else 0,
+            status,
+            public_key,
+            first_seen,
+            now(),
+            key_changed
+        ))
+
+        try:
+            cur.execute("""
+                UPDATE nodes
+                SET public_key = COALESCE(NULLIF(?, ''), public_key),
+                    firmware_version = COALESCE(?, firmware_version)
+                WHERE node_id = ?
+            """, (public_key, firmware_version, node_id))
+        except Exception:
+            pass
+
+        # The same physical node may have a legacy MAC id and a 2.8 key id.
+        if public_key:
+            try:
+                node_utils.merge_duplicate_identities(cur, public_key=public_key)
+            except Exception as e:
+                print(f"[{now()}] ⚠️ Ошибка объединения идентичности {node_id}: {e}")
+
+
+def update_node_from_telemetry(node_id, telemetry_data):
+    if not node_id:
+        return
+    
+    with get_db() as cur:
+        cur.execute("PRAGMA table_info(nodes)")
+        columns = [col[1] for col in cur.fetchall()]
         
-        while running and interface_ready.is_set():
-            time.sleep(1)
+        updates = []
+        params = []
         
-        if running:
-            print("⚠️  Потеря связи, переподключаемся...")
-            close_interface_safe()
+        column_mapping = {
+            'battery_level': 'battery_level',
+            'voltage': 'voltage',
+            'channel_utilization': 'channel_utilization',
+            'air_util_tx': 'air_util_tx',
+            'uptime_seconds': 'uptime_seconds',
+            'temperature': 'temperature',
+            'humidity': 'humidity',
+            'pressure': 'pressure',
+            'snr': 'snr'
+        }
+        
+        for key, col_name in column_mapping.items():
+            if col_name in columns and telemetry_data.get(key) is not None:
+                updates.append(f"{col_name} = ?")
+                params.append(telemetry_data[key])
+        
+        if updates:
+            params.append(node_id)
+            cur.execute(f"UPDATE nodes SET {', '.join(updates)} WHERE node_id = ?", params)
+
+
+def update_node_from_position(node_id, position_data):
+    if not node_id:
+        return
+    
+    with get_db() as cur:
+        cur.execute("PRAGMA table_info(nodes)")
+        columns = [col[1] for col in cur.fetchall()]
+        
+        updates = []
+        params = []
+        
+        if 'latitude' in columns and position_data.get('latitude') is not None:
+            updates.append("latitude = ?")
+            params.append(position_data['latitude'])
+        if 'longitude' in columns and position_data.get('longitude') is not None:
+            updates.append("longitude = ?")
+            params.append(position_data['longitude'])
+        if 'altitude' in columns and position_data.get('altitude') is not None:
+            updates.append("altitude = ?")
+            params.append(position_data['altitude'])
+        
+        if updates:
+            params.append(node_id)
+            cur.execute(f"UPDATE nodes SET {', '.join(updates)} WHERE node_id = ?", params)
+
+
+def load_channels_from_interface(interface):
+    """
+    Загружает информацию о каналах с устройства.
+    Читает реальные значения uplink_enabled и downlink_enabled из channel.settings.
+    Правильно определяет роль канала: PRIMARY (1), SECONDARY (0 или 2), DISABLED (остальное)
+    """
+    try:
+        channels = []
+        if hasattr(interface.localNode, 'channels') and interface.localNode.channels:
+            ch_data = interface.localNode.channels
             
-except KeyboardInterrupt:
-    print("\n⏹ Остановлено")
-    running = False
-    close_interface_safe()
-    if db:
-        db.close()
+            if isinstance(ch_data, dict):
+                items = ch_data.items()
+            elif isinstance(ch_data, list):
+                items = enumerate(ch_data)
+            else:
+                items = []
+            
+            for idx, channel in items:
+                if not channel:
+                    continue
+                
+                # Получаем настройки канала
+                settings = channel.settings if hasattr(channel, 'settings') else None
+                
+                # Определяем имя канала
+                channel_name = ''
+                if settings and hasattr(settings, 'name') and settings.name:
+                    channel_name = settings.name
+                
+                # Определяем роль канала
+                # Из отладки: PRIMARY = 1, SECONDARY = 0 или 2, остальное DISABLED
+                role = 'DISABLED'
+                if hasattr(channel, 'role'):
+                    role_value = channel.role
+                    if role_value == 1:
+                        role = 'PRIMARY'
+                    elif role_value == 0 or role_value == 2:
+                        role = 'SECONDARY'
+                    # иначе оставляем DISABLED (-1, None и т.д.)
+                
+                # Отладка каналов (если включена в конфиге)
+                if DEBUG_CHANNELS:
+                    print(f"\n🔍 ОТЛАДКА КАНАЛА {idx}:")
+                    if hasattr(channel, 'role'):
+                        print(f"   channel.role = {channel.role} (тип: {type(channel.role).__name__})")
+                    print(f"   Определена роль: {role}")
+                    if settings and hasattr(settings, 'name') and settings.name:
+                        print(f"   Имя канала: {settings.name}")
+                
+                # Определяем наличие PSK
+                has_psk = False
+                psk_preview = ''
+                if settings and hasattr(settings, 'psk') and settings.psk:
+                    psk = settings.psk
+                    if psk and len(psk) > 0:
+                        none_psk = b'\x00' * 32
+                        if psk != none_psk:
+                            has_psk = True
+                            psk_preview = format_psk(psk)
+                
+                # Читаем реальные значения uplink_enabled и downlink_enabled
+                uplink_enabled = 1  # значение по умолчанию
+                downlink_enabled = 1  # значение по умолчанию
+                
+                if settings:
+                    # Пробуем прочитать uplink_enabled
+                    if hasattr(settings, 'uplink_enabled'):
+                        uplink_enabled = 1 if settings.uplink_enabled else 0
+                    elif hasattr(settings, 'uplinkEnabled'):
+                        uplink_enabled = 1 if settings.uplinkEnabled else 0
+                    
+                    # Пробуем прочитать downlink_enabled
+                    if hasattr(settings, 'downlink_enabled'):
+                        downlink_enabled = 1 if settings.downlink_enabled else 0
+                    elif hasattr(settings, 'downlinkEnabled'):
+                        downlink_enabled = 1 if settings.downlinkEnabled else 0
+                
+                channels.append({
+                    'index': idx,
+                    'name': channel_name,
+                    'role': role,
+                    'has_psk': has_psk,
+                    'psk_preview': psk_preview,
+                    'uplink_enabled': uplink_enabled,
+                    'downlink_enabled': downlink_enabled
+                })
+        
+        if channels:
+            with get_db() as cur:
+                cur.execute("DELETE FROM channels")
+                ts = now()
+                for ch in channels:
+                    psk_display = format_psk_for_display(ch.get('psk_preview', ''), ch.get('has_psk', False))
+                    cur.execute("""
+                        INSERT INTO channels (ts, channel_index, name, role, has_psk, psk_preview, uplink_enabled, downlink_enabled)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        ts, 
+                        ch.get('index', 0), 
+                        ch.get('name', ''),
+                        1 if ch.get('role') == 'PRIMARY' else 0,
+                        1 if ch.get('has_psk') else 0,
+                        psk_display,
+                        ch.get('uplink_enabled', 1),
+                        ch.get('downlink_enabled', 1)
+                    ))
+            print(f"\n📻 Сохранено {len(channels)} каналов в БД")
+            # Выводим информацию о ролях каналов
+            for ch in channels:
+                print(f"   Канал {ch['index']}: роль={ch['role']}, имя={ch['name'] or '(без имени)'}")
+        
+        return channels
+    except Exception as e:
+        print(f"❌ Ошибка загрузки каналов: {e}")
+        return []
+
+
+def onClientNotification(notification, interface=None):
+    """Логирует уведомления прошивки (rate limit, PKI, ошибки traceroute и т.п.)."""
+    try:
+        from meshtastic.protobuf import mesh_pb2
+        ntype = notification.type
+        try:
+            tname = mesh_pb2.ClientNotification.NotificationType.Name(ntype)
+        except Exception:
+            tname = str(ntype)
+        msg = getattr(notification, 'message', '')
+        reply_id = getattr(notification, 'reply_id', None)
+        print(f"[NOTIFY] {tname}: {msg} (reply_id={reply_id})")
+    except Exception as e:
+        print(f"[NOTIFY] parse error: {e}")
+
+
+def main():
+    global running
+
+    try:
+        import updater
+        updater.start_background_check()
+    except Exception as e:
+        print(f"⚠️ Проверка обновлений недоступна: {e}")
+    
+    pub.subscribe(onReceive,    "meshtastic.receive")
+    pub.subscribe(onClientNotification, "meshtastic.clientNotification")
+    pub.subscribe(onConnection, "meshtastic.connection.established")
+    pub.subscribe(onDisconnect, "meshtastic.connection.lost")
+    
+    trace_module.init_traceroute(
+        db_instance=db,
+        db_lock_instance=db_lock,
+        iface_ref_instance=iface_ref,
+        interface_lock_instance=interface_lock,
+        get_name_function=get_name,
+        websocket_instance=ws_module,
+        debug_packets=DEBUG_PACKETS
+    )
+    print("🔍 Traceroute модуль интегрирован")
+    
+    node_utils.init_node_utils({
+        'iface_ref': iface_ref,
+        'interface_lock': interface_lock,
+        'get_db': get_db_connection,
+        'update_node': upsert_node,
+        'config': config
+    })
+    print("📡 NodeUtils модуль инициализирован")
+    
+    ack_nak.init_ack_nak({
+        'db': db,
+        'db_lock': db_lock,
+        'iface_ref': iface_ref,
+        'interface_lock': interface_lock,
+        'websocket': ws_module,
+        'get_my_id': get_my_id,
+        'debug_packets': DEBUG_PACKETS,
+        'debug_outgoing': DEBUG_OUTGOING
+    })
+    
+    ack_nak.configure(
+        timeout_seconds=ACK_TIMEOUT_SECONDS,
+        max_pending_lifetime=MAX_PENDING_LIFETIME,
+        max_total_pending=MAX_TOTAL_PENDING
+    )
+    
+    ack_nak.start_timeout_checker(interval_seconds=5)
+    
+    print("✅ ACK/NAK модуль интегрирован")
+    
+    pub.subscribe(ack_nak.on_ack_nak, "meshtastic.ack")
+    
+    display_mirror.init_display_mirror({
+        'notify': ws_module.notify_display_frame,
+        'get_iface': lambda: iface_ref[0],
+        'client_count': ws_module.get_clients_count,
+    })
+    print("📺 Зеркало экрана ноды инициализировано")
+    
+    api_config = {
+        'api_port': API_PORT,
+        'enable_auth': ENABLE_AUTH,
+        'api_key': API_KEY,
+        'debug_packets': DEBUG_PACKETS,
+        'debug_outgoing': DEBUG_OUTGOING,
+        'version': VERSION
+    }
+    api_deps = {
+        'db': db,
+        'db_lock': db_lock,
+        'iface_ref': iface_ref,
+        'interface_lock': interface_lock,
+        'bot': bot,
+        'trace': trace_module,
+        'websocket': ws_module,
+        'get_name': get_name,
+        'get_my_id': get_my_id,
+        'get_db': get_db_connection,
+        'node_utils': node_utils,
+        'ack_nak': ack_nak,
+        'display': display_mirror,
+        'send_text_with_ack': send_text_with_ack
+    }
+    api.init_api(api_config, api_deps)
+    
+    api.set_connection_config(MODE, TCP_HOST, TCP_PORT, USB_PORT)
+    
+    print("🌐 API модуль инициализирован")
+    
+    api_thread = threading.Thread(target=api.run_api, daemon=False, name="API-Thread")
+    api_thread.start()
+    graceful.register_thread(api_thread)
+    
+    try:
+        ws_module.init_websocket(WEBSOCKET_PORT, ENABLE_AUTH, API_KEY)
+        ws_thread = ws_module.start()
+        if ws_thread:
+            graceful.register_thread(ws_thread)
+        print(f"🔌 WebSocket сервер запущен на порту {WEBSOCKET_PORT}")
+        
+        # Инициализируем логгер WebSocket для перехвата stdout
+        ws_logger.init(ws_module)
+        print("📝 Логирование в WebSocket включено")
+        
+    except Exception as e:
+        print(f"⚠️ WebSocket сервер не запущен: {e}")
+    
+    try:
+        while graceful.running:
+            interface = connect_to_device()
+            if interface is None:
+                if not graceful.running:
+                    break
+                continue
+            
+            while graceful.running and interface_ready.is_set():
+                time.sleep(1)
+            
+            if graceful.running:
+                print("⚠️ Потеря связи, переподключаемся...")
+                close_interface_safe()
+                
+    except KeyboardInterrupt:
+        print("\n⏹ Остановлено пользователем")
+    finally:
+        graceful._cleanup()
+
+
+if __name__ == '__main__':
+    main()

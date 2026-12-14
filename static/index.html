@@ -6,9 +6,38 @@
 <title>Meshtastic Monitor</title>
 <link rel="stylesheet" href="/static/style.css">
 <script src="/static/chart.js"></script>
+<script src="/static/utils.js"></script>
+<script src="/static/telemetry.js"></script>
+<script src="/static/config-ui.js"></script>
+<script src="/static/display-mirror.js"></script>
 <script src="/static/stats.js"></script>
 <script src="/static/traceroute.js"></script>
-<script src="/static/app.js"></script>
+<script src="/static/websocket_client.js"></script>
+<script src="/static/nodes_table.js"></script>
+<script src="/static/app-state.js"></script>
+<script src="/static/app-logs.js"></script>
+<script src="/static/app-active-chat.js"></script>
+<script src="/static/app-unread.js"></script>
+<script src="/static/app-toast.js"></script>
+<script src="/static/app-modal.js"></script>
+<script src="/static/app-node-filters.js"></script>
+<script src="/static/app-packets.js"></script>
+<script src="/static/app-updater.js"></script>
+<script src="/static/app-input.js"></script>
+<script src="/static/app-ws-status.js"></script>
+<script src="/static/app-messages.js"></script>
+<script src="/static/app-message-status.js"></script>
+<script src="/static/app-chat.js"></script>
+<script src="/static/app-chat-actions.js"></script>
+<script src="/static/app-sidebar-chats.js"></script>
+<script src="/static/app-node-details.js"></script>
+<script src="/static/app-sidebar.js"></script>
+<script src="/static/context-menu.js"></script>
+<script src="/static/app-data.js"></script>
+<script src="/static/app-bot.js"></script>
+<script src="/static/app-tabs.js"></script>
+<script src="/static/app-map.js"></script>
+<script src="/static/app-init.js"></script>
 </head>
 <body>
 
@@ -51,6 +80,9 @@
         <!-- ГРУППА: ЛИЧНЫЕ ЧАТЫ -->
         <div class="sidebar-group">
             <div class="group-header">💬 ЛИЧНЫЕ ЧАТЫ</div>
+            <div class="sidebar-search">
+                <input type="text" id="private-chat-search" placeholder="🔍 Поиск по имени или ID" oninput="onPrivateChatSearch(this.value)">
+            </div>
             <div class="group-content" id="private-chats-container"></div>
         </div>
     </aside>
@@ -60,10 +92,14 @@
             <div class="tab active" onclick="showTab('chat', event)">💬 Чат</div>
             <div class="tab" onclick="showTab('nodes', event)">📡 Узлы</div>
             <div class="tab" onclick="showTab('traceroute', event)">🔍 Traceroute</div>
+            <div class="tab" onclick="showTab('packets', event)">📦 Пакеты</div>
             <div class="tab" onclick="showTab('channels', event)">📻 Каналы</div>
             <div class="tab" onclick="showTab('stats', event)">📊 Статистика</div>
+            <div class="tab" onclick="showTab('map', event)">🗺️ Карта</div>
             <div class="tab" onclick="showTab('bot', event)">🤖 БОТ</div>
             <div class="tab" onclick="showTab('config', event)">⚙️ Моя нода</div>
+            <div class="tab" onclick="showTab('log', event)">📋 Лог</div>
+            <div class="tab" onclick="showTab('updater', event)">⬆️ Обновления</div>
         </div>
 
         <div class="panel active" id="panel-chat">
@@ -86,6 +122,17 @@
                 </div>
                 <div class="input-row">
                     <input id="msg-input" placeholder="Введите сообщение..." onkeydown="if(event.key==='Enter') sendMsg()">
+                    <select id="hop-limit" title="Ограничение хопов (пусто — по умолчанию)" style="background:#1a2030;color:#e2e8f0;border:1px solid #262d3a;border-radius:6px;padding:6px;font-size:12px;">
+                        <option value="">Хопы: авто</option>
+                        <option value="0">0</option>
+                        <option value="1">1</option>
+                        <option value="2">2</option>
+                        <option value="3">3</option>
+                        <option value="4">4</option>
+                        <option value="5">5</option>
+                        <option value="6">6</option>
+                        <option value="7">7</option>
+                    </select>
                     <button class="send-btn" onclick="sendMsg()">Отправить</button>
                 </div>
             </div>
@@ -103,6 +150,46 @@
                     </div>
                 </div>
             </div>
+            <div class="node-filter-bar" id="node-filter-bar">
+                <input type="text" id="node-filter-search" placeholder="🔍 Имя или ID узла..." oninput="onNodeFilterChange()">
+                <span class="filter-label">Избранное:</span>
+                <select id="node-filter-favorite" onchange="onNodeFilterChange()">
+                    <option value="all">Все</option>
+                    <option value="only">⭐ Только избранные</option>
+                    <option value="exclude">Без избранных</option>
+                </select>
+                <span class="filter-label">Игнор:</span>
+                <select id="node-filter-ignored" onchange="onNodeFilterChange()">
+                    <option value="all">Все</option>
+                    <option value="only">🚫 Только игнорируемые</option>
+                    <option value="exclude">Без игнорируемых</option>
+                </select>
+                <span class="filter-label">Last seen:</span>
+                <select id="node-filter-seen" onchange="onNodeFilterChange()">
+                    <option value="all">За всё время</option>
+                    <option value="1h">За 1 час</option>
+                    <option value="24h">За 24 часа</option>
+                    <option value="7d">За 7 дней</option>
+                    <option value="30d">За 30 дней</option>
+                </select>
+                <span class="filter-label">Хопы:</span>
+                <select id="node-filter-hops" onchange="onNodeFilterChange()">
+                    <option value="all">Все</option>
+                    <option value="0">Прямые (0)</option>
+                    <option value="1">≤ 1</option>
+                    <option value="2">≤ 2</option>
+                    <option value="3">≤ 3</option>
+                </select>
+                <span class="filter-label">SNR:</span>
+                <select id="node-filter-snr" onchange="onNodeFilterChange()">
+                    <option value="all">Любой</option>
+                    <option value="-5">≥ -5 дБ</option>
+                    <option value="-10">≥ -10 дБ</option>
+                    <option value="-15">≥ -15 дБ</option>
+                </select>
+                <button class="btn-secondary" onclick="resetNodeFilters()">♻️ Сброс</button>
+                <span class="filter-label" id="node-filter-count"></span>
+            </div>
             <div class="table-wrap" id="nodes-table-container">
                 <table>
                     <thead>
@@ -114,8 +201,14 @@
                             <th data-sort="model">Модель</th>
                             <th data-sort="coords">Координаты</th>
                             <th data-sort="battery">Батарея</th>
+                            <th data-sort="temp">🌡️ Темп.</th>
+                            <th data-sort="humidity">💧 Влаж.</th>
+                            <th data-sort="utilization">📡 Util</th>
+                            <th data-sort="snr">📶 SNR</th>
+                            <th data-sort="hops">🧭 Хопы</th>
                             <th data-sort="lastseen" class="sort-active sort-desc">Последний раз</th>
                             <th data-sort="changed">Изменения</th>
+                            <th>📋</th>
                         </tr>
                     </thead>
                     <tbody id="nodes-table"></tbody>
@@ -151,6 +244,54 @@
             </div>
         </div>
 
+        <div class="panel" id="panel-packets">
+            <div class="chat-header" style="display: flex; justify-content: space-between;">
+                <span>📦 ИНСПЕКТОР ПАКЕТОВ LoRa</span>
+                <div style="display: flex; gap: 8px;">
+                    <button class="btn-primary" onclick="refreshPackets()">🔄 Обновить</button>
+                    <button class="btn-secondary" onclick="exportPackets('csv')">💾 CSV</button>
+                    <button class="btn-secondary" onclick="exportPackets('json')">💾 JSON</button>
+                </div>
+            </div>
+            <div class="packet-filter-bar">
+                <input type="text" id="packet-search" placeholder="🔍 Поиск в raw..." oninput="onPacketFilterChange()">
+                <select id="packet-direction" onchange="onPacketFilterChange()">
+                    <option value="all">Все направления</option>
+                    <option value="in">Входящие</option>
+                    <option value="out">Исходящие</option>
+                </select>
+                <select id="packet-port" onchange="onPacketFilterChange()"><option value="">Все порты</option></select>
+                <input type="text" id="packet-node" placeholder="Узел (ID)..." oninput="onPacketFilterChange()">
+                <select id="packet-limit" onchange="onPacketFilterChange()">
+                    <option value="50">50</option>
+                    <option value="100" selected>100</option>
+                    <option value="200">200</option>
+                    <option value="500">500</option>
+                </select>
+                <span class="filter-label" id="packet-count"></span>
+            </div>
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Время</th>
+                            <th>Напр.</th>
+                            <th>От</th>
+                            <th>Кому</th>
+                            <th>Portnum</th>
+                            <th title="XEdDSA-подпись / PKI-шифрование / ack_proof">Защита</th>
+                            <th>Хопы</th>
+                            <th>SNR</th>
+                            <th>RSSI</th>
+                            <th>Packet ID</th>
+                            <th>Подробнее</th>
+                        </tr>
+                    </thead>
+                    <tbody id="packets-table"></tbody>
+                </table>
+            </div>
+        </div>
+
         <div class="panel" id="panel-channels">
             <div class="chat-header" style="display: flex; justify-content: space-between;">
                 <span>📻 КАНАЛЫ УСТРОЙСТВА</span>
@@ -166,7 +307,7 @@
         <!-- Вкладка статистики (только для своей ноды) -->
         <div class="panel" id="panel-stats">
             <div class="chat-header" style="display: flex; justify-content: space-between;">
-                <span>📊 СТАТИСТИКА МОЕЙ НОДЫ</span>
+                <span>📊 СТАТИСТИКА МОЕЙ НОДЫ <span id="stats-source-note" style="font-size:11px;color:#94a3b8;font-weight:normal;"></span></span>
                 <button class="btn-primary" onclick="refreshStats()">🔄 Обновить</button>
             </div>
             <div style="padding: 20px; overflow-y: auto;">
@@ -191,7 +332,9 @@
                 
                 <div class="config-section">
                     <div class="config-section-title">📈 Динамика пакетов</div>
-                    <canvas id="packets-chart" style="width: 100%; height: 400px;"></canvas>
+                    <div class="stats-chart-wrap">
+                        <canvas id="packets-chart"></canvas>
+                    </div>
                 </div>
                 
                 <div class="config-section">
@@ -217,6 +360,25 @@
             </div>
         </div>
 
+        <div class="panel" id="panel-map">
+            <div class="chat-header" style="display: flex; justify-content: space-between; align-items: center;">
+                <span>🗺️ КАРТА УЗЛОВ</span>
+                <div style="display: flex; gap: 10px; align-items: center;">
+                    <label style="font-size: 12px; color: #94a3b8;">
+                        <input type="checkbox" id="map-show-labels" checked onchange="renderMap()"> подписи
+                    </label>
+                    <span id="map-status" style="font-size: 12px; color: #94a3b8;"></span>
+                    <button class="btn-primary" id="map-load-btn" onclick="loadMapTiles()">🗺️ Загрузить карту</button>
+                    <button class="btn-secondary" onclick="fitMap()">🔍 Вписать</button>
+                </div>
+            </div>
+            <div id="map-wrap" style="position: relative; flex: 1; min-height: 300px;">
+                <canvas id="map-canvas" style="width: 100%; height: 100%; display: block;"></canvas>
+                <div id="map-tooltip" style="position: absolute; display: none; pointer-events: none; background: #1a2030; border: 1px solid #2d3748; border-radius: 6px; padding: 6px 10px; font-size: 12px; color: #e2e8f0; white-space: nowrap;"></div>
+                <div id="map-empty" style="position: absolute; inset: 0; display: none; align-items: center; justify-content: center; color: #6b7280; font-size: 14px;">Нет узлов с координатами</div>
+            </div>
+        </div>
+
         <div class="panel" id="panel-bot">
             <div class="chat-header">🤖 Управление ботом</div>
             <div style="padding: 20px;">
@@ -232,25 +394,25 @@
                         </div>
                     </div>
                     <div style="padding: 16px;">
-                        <p style="color: #9ca3af; font-size: 12px; margin-bottom: 8px;">🤖 Бот отвечает на команды:</p>
+                        <p style="color: #9ca3af; font-size: 12px; margin-bottom: 8px;">🤖 Бот отвечает на команды (регистр букв не важен):</p>
                         <ul style="color: #6b7280; font-size: 11px; margin-left: 20px;">
-                            <li><code>ping</code> или <code>Ping</code> - ответ с traceroute маршрутом до отправителя</li>
+                            <li><code>ping</code> - ответ с traceroute маршрутом до отправителя</li>
                             <li><code>status</code> - статус бота</li>
                             <li><code>help</code> - эта справка</li>
                         </ul>
-                        <p style="color: #fbbf24; font-size: 11px; margin-top: 12px;">⚠️ Бот отвечает только на сообщения, содержащие ровно одну команду без лишнего текста.</p>
+                        <p style="color: #fbbf24; font-size: 11px; margin-top: 12px;">⚠️ Бот отвечает только на сообщения, содержащие ровно одну команду без лишнего текста. Для каждого правила справа независимо включаются чаты для ответа: Broadcast, каналы и личные.</p>
                     </div>
                 </div>
 
                 <div class="bot-section">
                     <div class="bot-section-header">
-                        <span>📡 ЧАТЫ ДЛЯ ОТВЕТА</span>
+                        <span>🌐 ГЛОБАЛЬНЫЕ ЧАТЫ (СЛУШАТЬ КОМАНДЫ)</span>
                     </div>
                     <div style="padding: 16px;">
                         <div class="bot-rule-item">
                             <div>
                                 <div class="bot-rule-name">📢 Broadcast (общий чат)</div>
-                                <div class="bot-rule-desc">Ответ на команды в общем чате</div>
+                                <div class="bot-rule-desc">Бот слушает команды в общем чате</div>
                             </div>
                             <div class="bot-toggle">
                                 <label class="toggle-switch">
@@ -263,7 +425,7 @@
                         <div class="bot-rule-item">
                             <div>
                                 <div class="bot-rule-name">🔒 Приватные каналы</div>
-                                <div class="bot-rule-desc">Ответ на команды в приватных каналах (с PSK)</div>
+                                <div class="bot-rule-desc">Бот слушает команды в приватных каналах (с PSK)</div>
                             </div>
                             <div class="bot-toggle">
                                 <label class="toggle-switch">
@@ -276,7 +438,7 @@
                         <div class="bot-rule-item">
                             <div>
                                 <div class="bot-rule-name">💬 Личные сообщения</div>
-                                <div class="bot-rule-desc">Ответ на команды в личных сообщениях (ВКЛЮЧАТЬ ОСТОРОЖНО!)</div>
+                                <div class="bot-rule-desc">Бот слушает команды в личных сообщениях (ВКЛЮЧАТЬ ОСТОРОЖНО!)</div>
                             </div>
                             <div class="bot-toggle">
                                 <label class="toggle-switch">
@@ -290,7 +452,7 @@
 
                 <div class="bot-section">
                     <div class="bot-section-header">
-                        <span>📋 ПРАВИЛА (КОМАНДЫ)</span>
+                        <span>📋 ПРАВИЛА (КОМАНДЫ И ЧАТЫ ДЛЯ ОТВЕТА)</span>
                     </div>
                     <div id="bot-rules-list"></div>
                 </div>
@@ -358,9 +520,58 @@
                 </div>
             </div>
         </div>
+
+        <div class="panel" id="panel-log">
+            <div class="chat-header">
+                <span>📋 ЛОГ СИСТЕМЫ</span>
+                <div style="display: flex; gap: 8px;">
+                    <button class="btn-secondary" onclick="clearLogs()" style="font-size: 12px;">🗑️ Очистить</button>
+                    <button class="btn-secondary" onclick="toggleAutoScroll()" id="auto-scroll-btn" style="font-size: 12px;">📌 Автоскролл: Вкл</button>
+                </div>
+            </div>
+            <div class="log-container" id="log-container">
+                <div class="log-placeholder">📝 Ожидание логов...</div>
+            </div>
+        </div>
+
+        <div class="panel" id="panel-updater">
+            <div class="chat-header" style="display: flex; justify-content: space-between;">
+                <span>⬆️ ОБНОВЛЕНИЕ БИБЛИОТЕКИ MESHTASTIC</span>
+                <button class="btn-primary" onclick="updaterAction('check')">🔄 Проверить</button>
+            </div>
+            <div class="updater-card">
+                <div class="updater-row"><span>Текущая версия</span><strong id="updater-current">—</strong></div>
+                <div class="updater-row"><span>Доступна версия</span><strong id="updater-latest">—</strong></div>
+                <div class="updater-row"><span>Статус</span><span id="updater-status" class="updater-badge">—</span></div>
+                <div class="updater-row"><span>Последняя проверка</span><span id="updater-checked">—</span></div>
+                <div class="updater-row"><span>Автообновление при старте</span><span id="updater-auto">—</span></div>
+                <div id="updater-task" class="updater-task" style="display: none;"></div>
+                <div id="updater-error" class="updater-error" style="display: none;"></div>
+                <div class="updater-actions">
+                    <button class="btn-primary" id="updater-install-btn" onclick="updaterAction('update')">⬇️ Установить обновление</button>
+                    <button class="btn-secondary" id="updater-decline-btn" onclick="updaterAction('decline')">⏭️ Отклонить эту версию</button>
+                    <button class="btn-warning" onclick="updaterAction('rollback')">↩️ Откат к предыдущей версии</button>
+                </div>
+            </div>
+            <div class="updater-subtitle">📦 Резервные копии библиотеки</div>
+            <div class="table-wrap">
+                <table>
+                    <thead><tr><th>Версия</th><th>Дата создания</th><th>Папка</th></tr></thead>
+                    <tbody id="updater-backups"></tbody>
+                </table>
+            </div>
+
+            <div class="updater-section-spacer"></div>
+            <div class="chat-header" style="display: flex; justify-content: space-between; margin-top: 16px;">
+                <span>💾 ПРОШИВКА НОДЫ (OTA по WiFi)</span>
+            </div>
+            <div class="updater-card">
+                <div id="firmware-section-body" style="padding:16px;">
+                    <div style="text-align:center;color:#6b7280;">🔄 Загрузка списка прошивок...</div>
+                </div>
+            </div>
+        </div>
     </div>
 </div>
-
-<script src="/static/app.js"></script>
 </body>
 </html>

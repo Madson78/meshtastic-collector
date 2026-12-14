@@ -1,0 +1,20 @@
+Vendored Meshtastic Python library
+==================================
+
+Updated from meshtastic/python ``master`` (commit 795a0f00, 2026-11-20).
+Declared package version is still 2.7.11, but this snapshot is 69 commits
+ahead of the 2.7.11 PyPI release and ships protobufs generated from
+Meshtastic protobufs schema v2.8.3.
+
+``vendor/VERSION`` is set to ``2.7.11+master.795a0f00`` so the updater does
+not treat the older PyPI 2.7.11 wheel as newer and overwrite this snapshot.
+
+The 2.8 fields used by the collector are:
+
+* ``Data.xeddsa_signature`` — XEdDSA signature of the packet payload
+* ``Routing.ack_proof`` — proof carried by ACK/NAK responses
+* ``MeshPacket.pki_encrypted`` — packet was encrypted with PKI (X25519)
+* ``NodeInfo.has_xeddsa_signed`` / ``DeviceMetadata.has_xeddsa``
+
+If this tree is replaced by a PyPI wheel, check that those fields still exist
+and that ``mesh_interface`` handles the newer ``moduleConfig`` layout.

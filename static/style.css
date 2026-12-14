@@ -74,6 +74,7 @@ header h1 {
     overflow: hidden;
 }
 
+/* ==================== БОКОВАЯ ПАНЕЛЬ ==================== */
 .sidebar {
     width: 320px;
     background: #13181f;
@@ -81,11 +82,19 @@ header h1 {
     display: flex;
     flex-direction: column;
     flex-shrink: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    max-height: 100vh;
 }
 
 .sidebar-header {
     padding: 12px 16px;
     border-bottom: 1px solid #262d3a;
+    flex-shrink: 0;
+    position: sticky;
+    top: 0;
+    background: #13181f;
+    z-index: 20;
 }
 
 .sidebar-title {
@@ -163,6 +172,52 @@ input:checked + .toggle-slider:before {
     text-align: center;
 }
 
+/* ==================== ГРУППЫ В БОКОВОЙ ПАНЕЛИ ==================== */
+.sidebar-group {
+    margin-bottom: 0;
+    flex-shrink: 0;
+}
+
+.group-header {
+    padding: 8px 16px;
+    background: #0d1117;
+    font-size: 11px;
+    text-transform: uppercase;
+    color: #60a5fa;
+    letter-spacing: 1px;
+    border-bottom: 1px solid #262d3a;
+    font-weight: 600;
+    position: sticky;
+    top: 0;
+    z-index: 10;
+}
+
+.group-content {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+
+/* ==================== КОНТЕЙНЕРЫ С ОГРАНИЧЕНИЕМ ВЫСОТЫ И СКРОЛЛОМ ==================== */
+#broadcast-container {
+    flex-shrink: 0;
+}
+
+#channels-container-sidebar {
+    flex-shrink: 0;
+    max-height: 200px;
+    overflow-y: auto;
+    overflow-x: hidden;
+}
+
+#private-chats-container {
+    flex: 1;
+    overflow-y: auto;
+    overflow-x: hidden;
+    min-height: 100px;
+}
+
+/* ==================== ЭЛЕМЕНТЫ СПИСКА ==================== */
 .node-list {
     flex: 1;
     overflow-y: auto;
@@ -177,6 +232,7 @@ input:checked + .toggle-slider:before {
     align-items: center;
     gap: 8px;
     position: relative;
+    flex-shrink: 0;
 }
 
 .node-item:hover {
@@ -193,12 +249,13 @@ input:checked + .toggle-slider:before {
 }
 
 .node-item.unread {
-    background: rgba(248, 113, 113, 0.15);
-    border-left: 3px solid #f87171;
+    /* Убираем красную подсветку, оставляем только бейдж */
+    background: transparent;
+    border-left: none;
 }
 
 .node-item.unread:hover {
-    background: rgba(248, 113, 113, 0.25);
+    background: #1a2030;
 }
 
 .node-item.changed {
@@ -210,6 +267,7 @@ input:checked + .toggle-slider:before {
     color: #f87171;
 }
 
+/* ==================== ТОЧКИ СТАТУСА ==================== */
 .node-dot {
     width: 8px;
     height: 8px;
@@ -255,6 +313,19 @@ input:checked + .toggle-slider:before {
     100% { box-shadow: 0 0 0 0 rgba(167, 139, 250, 0); }
 }
 
+.node-dot.warning {
+    background: #fbbf24;
+    box-shadow: 0 0 0 0 rgba(251, 191, 36, 0.4);
+    animation: pulse-yellow 2s infinite;
+}
+
+@keyframes pulse-yellow {
+    0% { box-shadow: 0 0 0 0 rgba(251, 191, 36, 0.4); }
+    70% { box-shadow: 0 0 0 4px rgba(251, 191, 36, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(251, 191, 36, 0); }
+}
+
+/* ==================== ИНФОРМАЦИЯ УЗЛА ==================== */
 .node-info {
     flex: 1;
     min-width: 0;
@@ -374,6 +445,7 @@ input:checked + .toggle-slider:before {
     flex-shrink: 0;
 }
 
+/* ==================== BROADCAST И КАНАЛЫ ==================== */
 .broadcast .node-name {
     color: #fbbf24;
 }
@@ -398,11 +470,31 @@ input:checked + .toggle-slider:before {
     border-left: 3px solid #f87171;
 }
 
+/* ==================== СКРЫТИЕ ГРУПП ==================== */
+.sidebar-group[style*="display: none"] {
+    display: none !important;
+}
+
+/* ==================== ОСНОВНАЯ ОБЛАСТЬ ==================== */
 .main {
     flex: 1;
     display: flex;
     flex-direction: column;
     overflow: hidden;
+}
+
+.stats-chart-wrap {
+    position: relative;
+    width: 100%;
+    height: 360px;
+    max-height: 360px;
+    overflow: hidden;
+}
+
+.stats-chart-wrap canvas {
+    display: block;
+    width: 100% !important;
+    height: 100% !important;
 }
 
 .tabs {
@@ -472,6 +564,7 @@ input:checked + .toggle-slider:before {
     text-decoration: underline;
 }
 
+/* ==================== СООБЩЕНИЯ ==================== */
 .messages {
     flex: 1;
     overflow-y: auto;
@@ -493,6 +586,11 @@ input:checked + .toggle-slider:before {
 
 .msg:hover {
     filter: brightness(1.1);
+}
+
+.msg-text {
+    white-space: pre-wrap;
+    word-break: break-word;
 }
 
 .msg.incoming {
@@ -556,6 +654,7 @@ input:checked + .toggle-slider:before {
     gap: 8px;
 }
 
+/* ==================== БЕЙДЖИ ХОПОВ ==================== */
 .hops-badge {
     display: inline-block;
     padding: 2px 6px;
@@ -585,6 +684,7 @@ input:checked + .toggle-slider:before {
     border-color: rgba(248, 113, 113, 0.3);
 }
 
+/* ==================== ВВОД СООБЩЕНИЯ ==================== */
 .chat-input {
     padding: 12px 16px;
     background: #13181f;
@@ -661,6 +761,7 @@ input:checked + .toggle-slider:before {
     opacity: 0.85;
 }
 
+/* ==================== ТАБЛИЦЫ ==================== */
 .table-wrap {
     flex: 1;
     overflow: auto;
@@ -730,6 +831,7 @@ tr:hover td {
     background: rgba(96, 165, 250, 0.1);
 }
 
+/* ==================== КНОПКИ ==================== */
 .btn-primary {
     background: #a78bfa;
     border: none;
@@ -775,6 +877,45 @@ tr:hover td {
     opacity: 0.85;
 }
 
+.btn-details {
+    background: none;
+    border: none;
+    color: #60a5fa;
+    cursor: pointer;
+    font-size: 16px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    transition: all 0.2s;
+}
+
+.btn-details:hover {
+    background: rgba(96, 165, 250, 0.2);
+    transform: scale(1.1);
+}
+
+.btn-refresh-node {
+    background: rgba(74, 222, 128, 0.12);
+    border: 1px solid rgba(74, 222, 128, 0.35);
+    color: #4ade80;
+    cursor: pointer;
+    font-size: 11px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    margin-left: 4px;
+    white-space: nowrap;
+    transition: all 0.2s;
+}
+
+.btn-refresh-node:hover {
+    background: rgba(74, 222, 128, 0.25);
+}
+
+.btn-refresh-node:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+/* ==================== ЦВЕТА ТЕКСТА ==================== */
 .mono {
     font-family: 'Courier New', monospace;
     font-size: 11px;
@@ -786,6 +927,7 @@ tr:hover td {
 .red { color: #f87171; }
 .muted { color: #6b7280; }
 
+/* ==================== БЕЙДЖИ РОЛЕЙ ==================== */
 .role-badge {
     display: inline-block;
     padding: 2px 6px;
@@ -836,6 +978,7 @@ tr:hover td {
     color: #9ca3af;
 }
 
+/* ==================== TRACEROUTE ==================== */
 .route-hops {
     display: flex;
     flex-wrap: wrap;
@@ -885,6 +1028,7 @@ tr:hover td {
     border: 1px solid rgba(251, 191, 36, 0.3);
 }
 
+/* ==================== СЕКЦИИ КОНФИГУРАЦИИ ==================== */
 .config-section {
     background: #1a2030;
     border: 1px solid #262d3a;
@@ -942,6 +1086,121 @@ tr:hover td {
     border-radius: 4px;
 }
 
+/* ==================== ПРОШИВКИ (OTA) ==================== */
+.fw-upload {
+    margin-bottom: 16px;
+}
+
+.fw-upload-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+}
+
+.fw-upload-row input[type="file"] {
+    background: #0d1117;
+    color: #e2e8f0;
+    border: 1px solid #262d3a;
+    border-radius: 6px;
+    padding: 6px 8px;
+    font-size: 12px;
+    max-width: 320px;
+}
+
+.fw-version-input {
+    background: #0d1117;
+    color: #e2e8f0;
+    border: 1px solid #262d3a;
+    border-radius: 6px;
+    padding: 7px 10px;
+    font-size: 13px;
+    min-width: 180px;
+}
+
+.fw-hint {
+    color: #6b7280;
+    font-size: 12px;
+    margin-top: 8px;
+}
+
+.fw-hint code {
+    color: #93c5fd;
+}
+
+.fw-ota-panel {
+    background: #0d1117;
+    border: 1px solid #262d3a;
+    border-radius: 8px;
+    padding: 12px;
+    margin-bottom: 16px;
+}
+
+.fw-backups {
+    background: #0d1117;
+    border: 1px solid #262d3a;
+    border-radius: 8px;
+    padding: 12px;
+    margin-bottom: 16px;
+}
+
+.fw-backups-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 13px;
+    color: #e2e8f0;
+    margin-bottom: 8px;
+}
+
+.fw-ota-status {
+    font-size: 13px;
+    color: #e2e8f0;
+    margin-bottom: 8px;
+    word-break: break-word;
+}
+
+.fw-progress {
+    height: 10px;
+    background: #1a2030;
+    border-radius: 5px;
+    overflow: hidden;
+}
+
+.fw-progress-fill {
+    height: 100%;
+    width: 0;
+    background: linear-gradient(90deg, #60a5fa, #4ade80);
+    transition: width 0.3s ease;
+}
+
+.fw-ota-meta {
+    color: #6b7280;
+    font-size: 12px;
+    margin-top: 6px;
+}
+
+.fw-table-wrap {
+    overflow-x: auto;
+}
+
+.fw-table-wrap table {
+    width: 100%;
+}
+
+.fw-btn {
+    font-size: 11px;
+    padding: 4px 8px;
+}
+
+.fw-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+/* ==================== БОТ ==================== */
 .bot-section {
     background: #1a2030;
     border: 1px solid #262d3a;
@@ -985,6 +1244,38 @@ tr:hover td {
     margin-top: 4px;
 }
 
+.bot-rule-main {
+    flex: 1;
+    min-width: 0;
+}
+
+.bot-rule-targets {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 14px;
+    margin-left: auto;
+}
+
+.bot-target {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 11px;
+    color: #9ca3af;
+    cursor: pointer;
+    user-select: none;
+    white-space: nowrap;
+}
+
+.bot-target-label {
+    line-height: 1;
+}
+
+.bot-target .toggle-switch {
+    flex-shrink: 0;
+}
+
 .bot-toggle {
     display: flex;
     align-items: center;
@@ -1008,6 +1299,7 @@ tr:hover td {
     color: #f87171;
 }
 
+/* ==================== КАНАЛЫ ==================== */
 .channel-badge {
     display: inline-block;
     padding: 2px 8px;
@@ -1042,6 +1334,81 @@ tr:hover td {
     color: #f87171;
 }
 
+.channel-section-title {
+    padding: 8px 16px;
+    background: #0d1117;
+    font-size: 10px;
+    text-transform: uppercase;
+    color: #a78bfa;
+    letter-spacing: 1px;
+    border-bottom: 1px solid #262d3a;
+}
+
+/* ==================== MQTT БЕЙДЖИ ДЛЯ КАНАЛОВ ==================== */
+.mqtt-badge {
+    display: inline-block;
+    padding: 4px 10px;
+    border-radius: 6px;
+    font-size: 11px;
+    font-weight: 500;
+    font-family: monospace;
+    white-space: nowrap;
+}
+
+/* UPLOAD и DOWNLOAD одновременно (оба включены) */
+.mqtt-badge.mqtt-both {
+    background: rgba(96, 165, 250, 0.2);
+    color: #60a5fa;
+    border: 1px solid rgba(96, 165, 250, 0.4);
+}
+
+/* Только UPLOAD (отправка в MQTT) */
+.mqtt-badge.mqtt-uplink {
+    background: rgba(74, 222, 128, 0.2);
+    color: #4ade80;
+    border: 1px solid rgba(74, 222, 128, 0.4);
+}
+
+/* Только DOWNLOAD (приём из MQTT) */
+.mqtt-badge.mqtt-downlink {
+    background: rgba(251, 191, 36, 0.2);
+    color: #fbbf24;
+    border: 1px solid rgba(251, 191, 36, 0.4);
+}
+
+/* MQTT полностью отключён */
+.mqtt-badge.mqtt-off {
+    background: rgba(107, 114, 128, 0.2);
+    color: #6b7280;
+    border: 1px solid rgba(107, 114, 128, 0.3);
+}
+
+/* Hover эффекты для MQTT бейджей */
+.mqtt-badge.mqtt-both:hover {
+    background: rgba(96, 165, 250, 0.35);
+    transform: scale(1.02);
+    transition: all 0.2s ease;
+}
+
+.mqtt-badge.mqtt-uplink:hover {
+    background: rgba(74, 222, 128, 0.35);
+    transform: scale(1.02);
+    transition: all 0.2s ease;
+}
+
+.mqtt-badge.mqtt-downlink:hover {
+    background: rgba(251, 191, 36, 0.35);
+    transform: scale(1.02);
+    transition: all 0.2s ease;
+}
+
+.mqtt-badge.mqtt-off:hover {
+    background: rgba(107, 114, 128, 0.35);
+    transform: scale(1.02);
+    transition: all 0.2s ease;
+}
+
+/* ==================== СКРОЛЛБАР ==================== */
 ::-webkit-scrollbar {
     width: 6px;
     height: 6px;
@@ -1056,26 +1423,38 @@ tr:hover td {
     border-radius: 3px;
 }
 
-.channel-section-title {
-    padding: 8px 16px;
-    background: #0d1117;
-    font-size: 10px;
-    text-transform: uppercase;
-    color: #a78bfa;
-    letter-spacing: 1px;
-    border-bottom: 1px solid #262d3a;
+/* Скроллбар для боковой панели */
+.sidebar::-webkit-scrollbar,
+#private-chats-container::-webkit-scrollbar,
+#channels-container-sidebar::-webkit-scrollbar {
+    width: 6px;
 }
 
-.node-dot.warning {
-    background: #fbbf24;
-    box-shadow: 0 0 0 0 rgba(251, 191, 36, 0.4);
-    animation: pulse-yellow 2s infinite;
+.sidebar::-webkit-scrollbar-track,
+#private-chats-container::-webkit-scrollbar-track,
+#channels-container-sidebar::-webkit-scrollbar-track {
+    background: transparent;
 }
 
-@keyframes pulse-yellow {
-    0% { box-shadow: 0 0 0 0 rgba(251, 191, 36, 0.4); }
-    70% { box-shadow: 0 0 0 4px rgba(251, 191, 36, 0); }
-    100% { box-shadow: 0 0 0 0 rgba(251, 191, 36, 0); }
+.sidebar::-webkit-scrollbar-thumb,
+#private-chats-container::-webkit-scrollbar-thumb,
+#channels-container-sidebar::-webkit-scrollbar-thumb {
+    background: #334155;
+    border-radius: 3px;
+}
+
+.sidebar::-webkit-scrollbar-thumb:hover,
+#private-chats-container::-webkit-scrollbar-thumb:hover,
+#channels-container-sidebar::-webkit-scrollbar-thumb:hover {
+    background: #475569;
+}
+
+/* Firefox */
+.sidebar,
+#private-chats-container,
+#channels-container-sidebar {
+    scrollbar-width: thin;
+    scrollbar-color: #334155 transparent;
 }
 
 /* ==================== МОДАЛЬНОЕ ОКНО ==================== */
@@ -1221,7 +1600,7 @@ tr:hover td {
     transform: scale(1.02);
 }
 
-/* Подсветка поля ввода при превышении лимита */
+/* ==================== ПОЛЕ ВВОДА ==================== */
 #msg-input.too-long {
     border-color: #f87171 !important;
     background: rgba(248, 113, 113, 0.05);
@@ -1234,7 +1613,7 @@ tr:hover td {
     padding: 0 4px;
 }
 
-/* Поиск узлов */
+/* ==================== ПОИСК ==================== */
 .search-box {
     margin-bottom: 12px;
 }
@@ -1258,57 +1637,724 @@ tr:hover td {
     color: #6b7280;
 }
 
-/* Секции в боковой панели */
-.sidebar-section {
-    margin-bottom: 16px;
+/* ==================== ДЕТАЛЬНАЯ КАРТОЧКА УЗЛА ==================== */
+.node-details-modal {
+    max-width: 600px;
+    width: 90%;
+    max-height: 90vh;
+    overflow-y: auto;
 }
 
-.section-title {
-    padding: 8px 16px;
-    background: #0d1117;
-    font-size: 11px;
-    text-transform: uppercase;
-    color: #60a5fa;
-    letter-spacing: 1px;
+.node-details-header {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    margin-bottom: 20px;
+    padding-bottom: 16px;
     border-bottom: 1px solid #262d3a;
-    font-weight: 600;
 }
 
-.section-title .section-count {
+.node-details-avatar {
+    width: 64px;
+    height: 64px;
+    border-radius: 32px;
+    background: linear-gradient(135deg, #1e3a5f, #0a0e14);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 28px;
+    font-weight: bold;
+    color: #60a5fa;
+    flex-shrink: 0;
+}
+
+.node-details-title {
+    flex: 1;
+    min-width: 0;
+}
+
+.node-details-title h2 {
+    font-size: 20px;
+    margin-bottom: 4px;
+}
+
+.node-details-title .node-id {
+    font-size: 12px;
+    font-family: monospace;
+}
+
+.node-details-title .node-time {
+    font-size: 11px;
     color: #6b7280;
-    font-size: 10px;
-    margin-left: 8px;
+    margin-top: 4px;
+    display: flex;
+    gap: 16px;
+    flex-wrap: wrap;
 }
 
-.section-content {
-    list-style: none;
-    margin: 0;
-    padding: 0;
+.node-details-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 16px;
+    margin-bottom: 20px;
 }
 
-/* Группы в боковой панели */
-.sidebar-group {
-    margin-bottom: 16px;
+.node-details-card {
+    background: #1a2030;
+    border-radius: 12px;
+    padding: 12px;
 }
 
-.group-header {
-    padding: 8px 16px;
-    background: #0d1117;
+.node-details-card-title {
     font-size: 11px;
     text-transform: uppercase;
-    color: #60a5fa;
+    color: #6b7280;
+    margin-bottom: 8px;
     letter-spacing: 1px;
-    border-bottom: 1px solid #262d3a;
+}
+
+.node-details-card-content {
+    font-size: 14px;
+}
+
+.node-details-card-content .label {
+    color: #6b7280;
+    width: 80px;
+    display: inline-block;
+}
+
+.node-details-card-content .value {
+    color: #e2e8f0;
+    font-family: monospace;
+}
+
+.refresh-btn {
+    background: #4ade80;
+    border: none;
+    padding: 8px 16px;
+    border-radius: 8px;
+    cursor: pointer;
+    color: #0a0e14;
     font-weight: 600;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    transition: opacity 0.2s;
+    flex-shrink: 0;
 }
 
-.group-content {
-    list-style: none;
-    margin: 0;
+.refresh-btn:hover {
+    opacity: 0.85;
+}
+
+.refresh-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.telemetry-chart-container {
+    margin-top: 20px;
+    padding-top: 16px;
+    border-top: 1px solid #262d3a;
+}
+
+.telemetry-chart-container h4 {
+    font-size: 14px;
+    margin-bottom: 12px;
+    color: #60a5fa;
+}
+
+#node-telemetry-chart {
+    max-height: 200px;
+}
+
+/* ==================== КНОПКА WARNING ==================== */
+.btn-warning {
+    background: #fbbf24;
+    color: #0a0e14;
+    border: none;
+    padding: 6px 16px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-weight: 500;
+    transition: opacity 0.2s;
+}
+
+.btn-warning:hover {
+    opacity: 0.85;
+}
+
+.btn-warning:active {
+    transform: scale(0.98);
+}
+
+/* ==================== ЛОГИ ==================== */
+.log-container {
+    flex: 1;
+    overflow-y: auto;
+    background: #0d1117;
+    font-family: 'Courier New', 'Fira Code', monospace;
+    font-size: 12px;
     padding: 0;
+    margin: 0;
+    line-height: 1.3;
 }
 
-/* Скрытие группы каналов если нет каналов */
-.sidebar-group[style*="display: none"] {
-    display: none !important;
+.log-entry {
+    padding: 0 8px;
+    border-bottom: 1px solid #1a2030;
+    white-space: pre-wrap;
+    word-break: break-all;
+    margin: 0;
+}
+
+.log-entry:hover {
+    background: #1a2030;
+}
+
+.log-time {
+    color: #6b7280;
+    margin-right: 8px;
+    user-select: none;
+    font-size: 11px;
+    display: inline-block;
+}
+
+.log-level {
+    display: inline-block;
+    min-width: 55px;
+    margin-right: 8px;
+    font-weight: 500;
+    font-size: 11px;
+}
+
+.log-level-INFO {
+    color: #60a5fa;
+}
+
+.log-level-WARNING {
+    color: #fbbf24;
+}
+
+.log-level-ERROR {
+    color: #f87171;
+}
+
+.log-level-DEBUG {
+    color: #a78bfa;
+}
+
+.log-message {
+    color: #e2e8f0;
+    font-size: 12px;
+    display: inline;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+.log-placeholder {
+    text-align: center;
+    padding: 40px;
+    color: #6b7280;
+}
+
+/* Полоса прокрутки для логов */
+.log-container::-webkit-scrollbar {
+    width: 6px;
+}
+
+.log-container::-webkit-scrollbar-track {
+    background: #0d1117;
+}
+
+.log-container::-webkit-scrollbar-thumb {
+    background: #262d3a;
+    border-radius: 3px;
+}
+
+.log-container::-webkit-scrollbar-thumb:hover {
+    background: #334155;
+}
+
+/* ==================== TOAST-УВЕДОМЛЕНИЯ ==================== */
+.toast-container {
+    position: fixed;
+    top: 16px;
+    right: 16px;
+    z-index: 10000;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    max-width: 360px;
+    pointer-events: none;
+}
+
+.toast {
+    position: relative;
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 12px 14px 16px;
+    background: #1a2030;
+    border: 1px solid #334155;
+    border-left: 3px solid #60a5fa;
+    border-radius: 8px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+    color: #e2e8f0;
+    pointer-events: auto;
+    overflow: hidden;
+    animation: toast-in 0.25s ease-out;
+}
+
+.toast-hiding {
+    animation: toast-out 0.25s ease-in forwards;
+}
+
+.toast-danger { border-left-color: #f87171; }
+.toast-warning { border-left-color: #fbbf24; }
+.toast-success { border-left-color: #4ade80; }
+
+.toast-icon {
+    font-size: 18px;
+    line-height: 1.2;
+}
+
+.toast-body {
+    flex: 1;
+    min-width: 0;
+}
+
+.toast-title {
+    font-size: 13px;
+    font-weight: 600;
+    margin-bottom: 2px;
+}
+
+.toast-message {
+    font-size: 12px;
+    color: #9ca3af;
+    line-height: 1.4;
+    word-break: break-word;
+}
+
+.toast-close {
+    font-size: 12px;
+    color: #6b7280;
+    cursor: pointer;
+    padding: 0 2px;
+}
+
+.toast-close:hover { color: #f87171; }
+
+.toast-progress {
+    position: absolute;
+    left: 0;
+    bottom: 0;
+    height: 2px;
+    background: #60a5fa;
+    animation-name: toast-progress;
+    animation-timing-function: linear;
+    animation-fill-mode: forwards;
+}
+
+@keyframes toast-in {
+    from { opacity: 0; transform: translateX(30px); }
+    to { opacity: 1; transform: translateX(0); }
+}
+
+@keyframes toast-out {
+    from { opacity: 1; transform: translateX(0); }
+    to { opacity: 0; transform: translateX(30px); }
+}
+
+@keyframes toast-progress {
+    from { width: 100%; }
+    to { width: 0%; }
+}
+
+.chat-notify-toggle {
+    margin-left: 6px;
+    font-size: 12px;
+    cursor: pointer;
+    opacity: 0.75;
+    user-select: none;
+}
+
+.chat-notify-toggle:hover { opacity: 1; }
+.chat-notify-toggle.notify-off { opacity: 0.45; }
+
+/* ==================== ФИЛЬТРЫ УЗЛОВ ==================== */
+.node-filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 14px;
+    background: #141a26;
+    border-bottom: 1px solid #262d3a;
+}
+
+.node-filter-bar input,
+.node-filter-bar select {
+    background: #1a2030;
+    color: #e2e8f0;
+    border: 1px solid #262d3a;
+    border-radius: 6px;
+    padding: 5px 8px;
+    font-size: 12px;
+    outline: none;
+}
+
+.node-filter-bar input:focus,
+.node-filter-bar select:focus { border-color: #60a5fa; }
+
+.node-filter-bar input { min-width: 180px; }
+
+.filter-label {
+    color: #9ca3af;
+    font-size: 11px;
+    margin-left: 4px;
+}
+
+.node-flag-btn {
+    background: none;
+    border: none;
+    cursor: pointer;
+    font-size: 14px;
+    padding: 2px 4px;
+    opacity: 0.35;
+}
+
+.node-flag-btn:hover { opacity: 1; }
+.node-flag-btn.is-active { opacity: 1; }
+
+/* ==================== ИНСПЕКТОР ПАКЕТОВ ==================== */
+.packet-filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    padding: 10px 14px;
+    background: #141a26;
+    border-bottom: 1px solid #262d3a;
+}
+
+.packet-filter-bar input,
+.packet-filter-bar select {
+    background: #1a2030;
+    color: #e2e8f0;
+    border: 1px solid #262d3a;
+    border-radius: 6px;
+    padding: 5px 8px;
+    font-size: 12px;
+}
+
+.packet-filter-bar input { min-width: 200px; }
+
+.packet-json {
+    background: #0d1117;
+    border: 1px solid #262d3a;
+    border-radius: 6px;
+    padding: 12px;
+    font-family: monospace;
+    font-size: 11px;
+    color: #93c5fd;
+    white-space: pre-wrap;
+    word-break: break-all;
+    max-height: 340px;
+    overflow: auto;
+}
+
+.packet-view-tabs {
+    display: flex;
+    gap: 6px;
+    margin-bottom: 10px;
+}
+
+.packet-view-tabs button {
+    background: #1a2030;
+    color: #9ca3af;
+    border: 1px solid #262d3a;
+    border-radius: 6px;
+    padding: 5px 10px;
+    cursor: pointer;
+    font-size: 12px;
+}
+
+.packet-view-tabs button.active {
+    color: #e2e8f0;
+    border-color: #60a5fa;
+}
+
+/* ==================== ВКЛАДКА ОБНОВЛЕНИЙ ==================== */
+.updater-card {
+    margin: 16px;
+    padding: 16px;
+    background: #141a26;
+    border: 1px solid #262d3a;
+    border-radius: 8px;
+}
+
+.updater-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 16px;
+    padding: 8px 0;
+    border-bottom: 1px solid #1f2735;
+    font-size: 13px;
+    color: #9ca3af;
+}
+
+.updater-row strong { color: #e2e8f0; font-family: monospace; }
+
+.updater-badge {
+    padding: 3px 10px;
+    border-radius: 12px;
+    font-size: 11px;
+    background: #1a2030;
+    color: #9ca3af;
+    border: 1px solid #334155;
+}
+
+.badge-up_to_date { color: #4ade80; border-color: #166534; }
+.badge-update_available { color: #fbbf24; border-color: #92400e; }
+.badge-updated, .badge-rolled_back { color: #60a5fa; border-color: #1e40af; }
+.badge-declined { color: #9ca3af; }
+.badge-error { color: #f87171; border-color: #991b1b; }
+.badge-running { color: #c084fc; border-color: #6b21a8; }
+
+.updater-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 16px;
+}
+
+.updater-actions button:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+}
+
+.updater-task {
+    margin-top: 12px;
+    padding: 10px;
+    background: #0d1117;
+    border: 1px solid #262d3a;
+    border-radius: 6px;
+    font-size: 12px;
+    color: #c084fc;
+}
+
+.updater-error {
+    margin-top: 12px;
+    padding: 10px;
+    background: rgba(248, 113, 113, 0.08);
+    border: 1px solid #991b1b;
+    border-radius: 6px;
+    font-size: 12px;
+    color: #f87171;
+}
+
+.updater-subtitle {
+    padding: 0 16px 8px;
+    color: #9ca3af;
+    font-size: 13px;
+}
+
+/* ==================== ПОИСК В ЛИЧНЫХ ЧАТАХ ==================== */
+.sidebar-search {
+    padding: 8px 12px;
+    background: #0d1117;
+    border-bottom: 1px solid #262d3a;
+}
+
+.sidebar-search input {
+    width: 100%;
+    box-sizing: border-box;
+    background: #1a2030;
+    border: 1px solid #262d3a;
+    border-radius: 6px;
+    padding: 6px 10px;
+    color: #e2e8f0;
+    font-size: 12px;
+    outline: none;
+}
+
+.sidebar-search input:focus {
+    border-color: #60a5fa;
+}
+
+.sidebar-search input::placeholder {
+    color: #6b7280;
+}
+
+/* ==================== КОНТЕКСТНОЕ МЕНЮ УЗЛА ==================== */
+.node-id-cell {
+    cursor: context-menu;
+}
+
+.node-context-menu {
+    position: fixed;
+    z-index: 10000;
+    min-width: 210px;
+    padding: 4px;
+    background: #111827;
+    border: 1px solid #262d3a;
+    border-radius: 8px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+}
+
+.node-context-menu .context-menu-item {
+    padding: 8px 12px;
+    border-radius: 6px;
+    color: #e2e8f0;
+    font-size: 13px;
+    white-space: nowrap;
+    cursor: pointer;
+    user-select: none;
+}
+
+.node-context-menu .context-menu-item:hover {
+    background: #1a2030;
+}
+
+/* ==================== ЗЕРКАЛО ЭКРАНА НОДЫ ==================== */
+.display-mirror-body {
+    padding: 16px;
+}
+.display-mirror-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 14px;
+}
+.display-mirror-toolbar button:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+.display-mirror-status {
+    font-size: 12px;
+    color: #9ca3af;
+}
+.display-mirror-wrap {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 160px;
+    padding: 16px;
+    background: #070a0f;
+    border: 1px solid #262d3a;
+    border-radius: 10px;
+}
+#display-mirror-canvas {
+    image-rendering: pixelated;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    background: #070a0f;
+    box-shadow: 0 0 28px rgba(96, 165, 250, 0.12) inset;
+}
+.display-mirror-placeholder {
+    color: #4b5563;
+    font-size: 13px;
+    text-align: center;
+}
+.display-mirror-hint {
+    margin-top: 10px;
+    font-size: 11px;
+    line-height: 1.5;
+    color: #6b7280;
+}
+
+/* ==================== РЕДАКТИРОВАНИЕ LORA НАСТРОЕК ==================== */
+#lora-config-table .config-label,
+#device-config-table .config-label {
+    width: 45%;
+}
+#lora-config-table .config-actions,
+#device-config-table .config-actions {
+    width: 96px;
+    text-align: right;
+    padding: 6px 12px 6px 0;
+    white-space: nowrap;
+}
+.lora-btn {
+    background: #262d3a;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    color: #e2e8f0;
+    cursor: pointer;
+    font-size: 13px;
+    line-height: 1;
+    padding: 5px 8px;
+    margin-left: 4px;
+    transition: background 0.15s, opacity 0.15s;
+}
+.lora-btn:hover {
+    background: #334155;
+}
+.lora-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+.lora-save-btn {
+    background: rgba(74, 222, 128, 0.16);
+    border-color: rgba(74, 222, 128, 0.4);
+}
+.lora-save-btn:hover {
+    background: rgba(74, 222, 128, 0.28);
+}
+.lora-cancel-btn {
+    background: rgba(248, 113, 113, 0.12);
+    border-color: rgba(248, 113, 113, 0.35);
+}
+.lora-cancel-btn:hover {
+    background: rgba(248, 113, 113, 0.25);
+}
+.lora-row-editing td {
+    background: rgba(96, 165, 250, 0.06);
+}
+.lora-input {
+    width: 100%;
+    max-width: 260px;
+    background: #0f1520;
+    border: 1px solid #3b4a63;
+    border-radius: 6px;
+    color: #e2e8f0;
+    font-family: 'Courier New', monospace;
+    font-size: 13px;
+    padding: 5px 8px;
+}
+.lora-input:focus {
+    outline: none;
+    border-color: #60a5fa;
+    box-shadow: 0 0 0 2px rgba(96, 165, 250, 0.15);
+}
+.lora-input-hint {
+    margin-top: 4px;
+    font-size: 10px;
+    color: #6b7280;
+    font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+}
+.lora-config-message {
+    padding: 0 16px;
+    font-size: 12px;
+    min-height: 18px;
+}
+.lora-config-message:not(:empty) {
+    padding: 10px 16px;
+}
+.lora-config-message.ok {
+    color: #4ade80;
+}
+.lora-config-message.error {
+    color: #f87171;
+}
+.lora-config-hint {
+    padding: 10px 16px 14px;
+    font-size: 11px;
+    line-height: 1.5;
+    color: #6b7280;
+    border-top: 1px solid #262d3a;
 }

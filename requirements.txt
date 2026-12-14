@@ -1,0 +1,10 @@
+# meshtastic==2.7.11 поставляется в vendor/ — не ставится из PyPI
+pyserial==3.5
+protobuf==7.36.2
+tabulate==0.9.0
+requests==2.32.3
+pyyaml==6.0.4
+pypubsub==4.0.7
+packaging==25.0
+bleak==3.1.0
+websockets==17.4

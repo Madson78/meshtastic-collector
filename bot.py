@@ -6,7 +6,7 @@ Bot module for Meshtastic collector
 - Private channels (приватные каналы)
 - Private messages (личные сообщения) - опционально
 Управление через дашборд (вкл/выкл, настройка правил)
-Версия 2.6 - полная синхронизация состояния с БД
+Версия 2.7 - улучшенный graceful shutdown и обработка ошибок
 """
 
 import json
@@ -15,85 +15,224 @@ import sqlite3
 import time
 import threading
 from urllib.request import urlopen, Request
-from urllib.error import URLError
-from datetime import datetime
+from urllib.error import URLError, HTTPError
+from datetime import datetime, timedelta
+from typing import Optional, Dict, Any, List, Tuple
+import copy
+from bot_state_lock import bot_state_lock, atomic_write_json
+import app_config
 
-# Конфигурация
-BOT_CONFIG_FILE = "bot_config.json"
-BOT_STATE_FILE = "bot_state.json"
-DB_PATH = "mesh_data.db"
+# Конфигурация (абсолютные пути от каталога модуля)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+BOT_CONFIG_FILE = os.path.join(BASE_DIR, "bot_config.json")
+BOT_STATE_FILE = os.path.join(BASE_DIR, "bot_state.json")
+DB_PATH = app_config.get_db_path()
 API_URL = "http://127.0.0.1:8765"
 
 DEBUG = True
+MAX_RETRIES = 3
+RETRY_DELAY = 1
+BOT_WORKER_INTERVAL = 2  # секунды
+MAX_CONFIG_SIZE = 1024 * 1024  # 1 MB
+
+
+def format_timestamp(value) -> str:
+    """Приводит ISO/DB-время к понятному виду «чч.мм.сс дд.мм.гггг»."""
+    if not value:
+        return ''
+    text = str(value).strip()
+    try:
+        return datetime.fromisoformat(text.replace(' ', 'T')).strftime('%H.%M.%S %d.%m.%Y')
+    except ValueError:
+        return text
+
+
+def truncate_message_utf8(text: str, max_bytes: int = 200) -> str:
+    """Обрезает текст по границе UTF-8, чтобы прошивка не резала сообщение.
+
+    Лимит Meshtastic считается в байтах, а не в символах: кириллица и
+    эмодзи занимают 2-4 байта.
+    """
+    text = text or ''
+    data = text.encode('utf-8')
+    if len(data) <= max_bytes:
+        return text
+    ellipsis = '…'
+    budget = max(0, max_bytes - len(ellipsis.encode('utf-8')))
+    return data[:budget].decode('utf-8', 'ignore') + ellipsis
 
 DEFAULT_BOT_CONFIG = {
     "enabled": True,
     "enabled_in_broadcast": True,
     "enabled_in_channels": True,
-    "enabled_in_private": False,  # По умолчанию выключено
+    "enabled_in_private": False,
     "rules": {
         "ping": {
             "enabled": True,
-            "response_template": "🏓 Pong! Я онлайн.\n\n📡 Traceroute к вам:\n{route_info}"
-        },
-        "Ping": {
-            "enabled": True,
-            "response_template": "🏓 Pong! Я онлайн.\n\n📡 Traceroute к вам:\n{route_info}"
+            "reply_in_broadcast": True,
+            "reply_in_channels": False,
+            "reply_in_private": False,
+            "response_template": "🏓 Pong! Я онлайн. 🕐 Время: {time}\n{route_info}"
         },
         "status": {
             "enabled": True,
+            "reply_in_broadcast": True,
+            "reply_in_channels": False,
+            "reply_in_private": False,
             "response_template": "📊 Статус бота: активен\n🕐 Время работы: {uptime}\n📡 Версия: 3.18"
         },
         "help": {
             "enabled": True,
-            "response_template": "🤖 Доступные команды:\n• ping/Ping - ответ с traceroute\n• status - статус бота\n• help - эта справка"
+            "reply_in_broadcast": True,
+            "reply_in_channels": False,
+            "reply_in_private": False,
+            "response_template": "🤖 Доступные команды (регистр не важен):\n• ping - ответ с traceroute\n• status - статус бота\n• help - эта справка"
         }
     }
 }
 
-def debug_print(msg):
+RULE_REPLY_DEFAULTS = {
+    "reply_in_broadcast": True,
+    "reply_in_channels": True,
+    "reply_in_private": True,
+}
+
+REPLY_TARGET_FIELDS = {
+    "broadcast": "reply_in_broadcast",
+    "channels": "reply_in_channels",
+    "private": "reply_in_private",
+}
+
+
+# Глобальные флаги
+_bot_running = True
+_bot_thread: Optional[threading.Thread] = None
+_state_reload_requested = threading.Event()
+
+
+def debug_print(msg: str):
+    """Отладочный вывод"""
     if DEBUG:
         print(f"[BOT DEBUG] {msg}")
 
-def load_bot_config():
+
+def is_db_available() -> bool:
+    """Проверяет, доступна ли база данных"""
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=1.0)
+        conn.execute("SELECT 1")
+        conn.close()
+        return True
+    except Exception as e:
+        debug_print(f"БД недоступна: {e}")
+        return False
+
+
+def _normalize_rules(rules: Any) -> Dict[str, Any]:
+    """Приводит правила к единому виду: без дублей по регистру и с флагами чатов."""
+    normalized: Dict[str, Any] = {}
+    canonical_names: Dict[str, str] = {}
+    if not isinstance(rules, dict):
+        return normalized
+
+    for raw_name, raw_data in rules.items():
+        name = str(raw_name).strip()
+        if not name:
+            continue
+        data = copy.deepcopy(raw_data) if isinstance(raw_data, dict) else {}
+        data["enabled"] = True
+        for field, default in RULE_REPLY_DEFAULTS.items():
+            data.setdefault(field, default)
+
+        canonical = name.casefold()
+        if canonical not in canonical_names:
+            canonical_names[canonical] = name
+            normalized[name] = data
+            continue
+
+        existing = normalized[canonical_names[canonical]]
+        if data.get("enabled", True):
+            existing["enabled"] = True
+        for field in RULE_REPLY_DEFAULTS:
+            if data.get(field, True):
+                existing[field] = True
+        if not existing.get("response_template") and data.get("response_template"):
+            existing["response_template"] = data["response_template"]
+
+    return normalized
+
+
+def _normalize_bot_config(config: Dict[str, Any]) -> Dict[str, Any]:
+    config.setdefault("enabled", True)
+    config.setdefault("enabled_in_broadcast", True)
+    config.setdefault("enabled_in_channels", True)
+    config.setdefault("enabled_in_private", False)
+    rules = _normalize_rules(config.get("rules", {}))
+    for key, value in DEFAULT_BOT_CONFIG["rules"].items():
+        if key.casefold() not in {name.casefold() for name in rules}:
+            rules[key] = copy.deepcopy(value)
+    config["rules"] = rules
+    return config
+
+
+def load_bot_config() -> Dict[str, Any]:
     """Загружает конфигурацию бота из файла"""
     if os.path.exists(BOT_CONFIG_FILE):
+        if os.path.getsize(BOT_CONFIG_FILE) > MAX_CONFIG_SIZE:
+            debug_print(f"Файл конфигурации слишком большой, используем значения по умолчанию")
+            return _normalize_bot_config(copy.deepcopy(DEFAULT_BOT_CONFIG))
+        
         try:
             with open(BOT_CONFIG_FILE, 'r') as f:
                 config = json.load(f)
-                # Добавляем новые поля если их нет
-                if "enabled_in_broadcast" not in config:
-                    config["enabled_in_broadcast"] = True
-                if "enabled_in_channels" not in config:
-                    config["enabled_in_channels"] = True
-                if "enabled_in_private" not in config:
-                    config["enabled_in_private"] = False
-                # Обновляем структуру правил
-                for key, value in DEFAULT_BOT_CONFIG["rules"].items():
-                    if key not in config.get("rules", {}):
-                        config["rules"][key] = value
-                return config
+                if not isinstance(config, dict):
+                    raise ValueError("config must be an object")
+                return _normalize_bot_config(config)
+        except json.JSONDecodeError as e:
+            debug_print(f"Ошибка парсинга конфигурации: {e}")
+            return _normalize_bot_config(copy.deepcopy(DEFAULT_BOT_CONFIG))
         except Exception as e:
             debug_print(f"Ошибка загрузки конфигурации: {e}")
-            return DEFAULT_BOT_CONFIG.copy()
-    return DEFAULT_BOT_CONFIG.copy()
+            return _normalize_bot_config(copy.deepcopy(DEFAULT_BOT_CONFIG))
+    return _normalize_bot_config(copy.deepcopy(DEFAULT_BOT_CONFIG))
 
-def save_bot_config(config):
+
+def save_bot_config(config: Dict[str, Any]):
     """Сохраняет конфигурацию бота в файл"""
     try:
-        with open(BOT_CONFIG_FILE, 'w') as f:
-            json.dump(config, f, indent=2, ensure_ascii=False)
+        with bot_state_lock(BOT_CONFIG_FILE):
+            atomic_write_json(BOT_CONFIG_FILE, config)
         debug_print("Конфигурация бота сохранена")
     except Exception as e:
         debug_print(f"Ошибка сохранения конфигурации: {e}")
 
-def load_bot_state():
+
+def _clamp_bot_state_to_db(state: Dict[str, Any]) -> Dict[str, Any]:
+    """Не даёт офсетам из старого bot_state.json опережать реальные ID в БД."""
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=5.0)
+        try:
+            max_id = conn.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()[0]
+        finally:
+            conn.close()
+        state["broadcast_last_id"] = min(int(state.get("broadcast_last_id", 0)), max_id)
+        for group in ("channels", "private"):
+            values = state.get(group) or {}
+            state[group] = {
+                key: min(int(value), max_id)
+                for key, value in values.items()
+            }
+    except Exception as e:
+        debug_print(f"Не удалось сверить офсеты бота с БД: {e}")
+    return state
+
+
+def load_bot_state() -> Dict[str, Any]:
     """Загружает состояние бота (последние ID для разных типов чатов)"""
     if os.path.exists(BOT_STATE_FILE):
         try:
             with open(BOT_STATE_FILE, 'r') as f:
                 state = json.load(f)
-                # Миграция старого формата
                 if "last_message_id" in state and "broadcast_last_id" not in state:
                     state = {
                         "broadcast_last_id": state["last_message_id"],
@@ -101,26 +240,46 @@ def load_bot_state():
                         "private": {}
                     }
                     save_bot_state(state)
-                # Добавляем недостающие поля
                 if "channels" not in state:
                     state["channels"] = {}
                 if "private" not in state:
                     state["private"] = {}
-                return state
-        except:
-            pass
+                return _clamp_bot_state_to_db(state)
+        except json.JSONDecodeError:
+            debug_print("Ошибка парсинга состояния бота, создаем новое")
+        except Exception as e:
+            debug_print(f"Ошибка загрузки состояния: {e}")
     return {"broadcast_last_id": 0, "channels": {}, "private": {}}
 
-def save_bot_state(state):
+
+def save_bot_offset(chat_type: str, key: str, value: int):
+    """Обновляет один офсет, не перезаписывая чужие изменения состояния."""
+    with bot_state_lock(BOT_STATE_FILE):
+        try:
+            with open(BOT_STATE_FILE, 'r') as f:
+                state = json.load(f)
+        except (OSError, ValueError):
+            state = {"broadcast_last_id": 0, "channels": {}, "private": {}}
+        state.setdefault('channels', {})
+        state.setdefault('private', {})
+        if chat_type == 'broadcast':
+            state['broadcast_last_id'] = value
+        else:
+            state.setdefault(chat_type, {})[key] = value
+        atomic_write_json(BOT_STATE_FILE, state)
+
+
+def save_bot_state(state: Dict[str, Any]):
     """Сохраняет состояние бота"""
     try:
-        with open(BOT_STATE_FILE, 'w') as f:
-            json.dump(state, f, indent=2)
+        with bot_state_lock(BOT_STATE_FILE):
+            atomic_write_json(BOT_STATE_FILE, state)
         debug_print("Состояние бота сохранено")
     except Exception as e:
         debug_print(f"Ошибка сохранения состояния: {e}")
 
-def reset_bot_state(chat_type="broadcast", chat_id=None):
+
+def reset_bot_state(chat_type: str = "broadcast", chat_id: Optional[str] = None) -> Dict[str, Any]:
     """
     Сбрасывает состояние бота для конкретного чата
     
@@ -143,130 +302,134 @@ def reset_bot_state(chat_type="broadcast", chat_id=None):
         debug_print("Сброшено состояние всех чатов")
     
     save_bot_state(state)
+    _state_reload_requested.set()
     return state
 
-def full_sync_bot_state():
+
+def full_sync_bot_state() -> bool:
     """
     Полная синхронизация состояния бота с реальными данными в БД
     Сбрасывает last_id для чатов, где сообщений больше нет
     Возвращает True если были изменения
     """
-    try:
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
-        state = load_bot_state()
-        updated = False
-        
-        # Проверяем Broadcast чат
-        if state.get("broadcast_last_id", 0) > 0:
-            # Проверяем, есть ли сообщения в Broadcast
-            count = cursor.execute("""
-                SELECT COUNT(*) FROM messages 
-                WHERE (to_id IN ('broadcast', '^all', '') OR to_id IS NULL)
-                  AND (channel = 0 OR channel IS NULL)
-            """).fetchone()[0]
+    if not is_db_available():
+        debug_print("БД недоступна, пропускаем синхронизацию")
+        return False
+    
+    for attempt in range(MAX_RETRIES):
+        try:
+            conn = sqlite3.connect(DB_PATH, timeout=10.0)
+            cursor = conn.cursor()
+            state = load_bot_state()
+            updated = False
             
-            if count == 0:
-                state["broadcast_last_id"] = 0
-                updated = True
-                debug_print("🔄 Broadcast: сброшен last_id (нет сообщений)")
-            else:
-                # Проверяем, что last_id не больше максимального ID
-                max_id = cursor.execute("""
-                    SELECT MAX(id) FROM messages 
+            if state.get("broadcast_last_id", 0) > 0:
+                count = cursor.execute("""
+                    SELECT COUNT(*) FROM messages 
                     WHERE (to_id IN ('broadcast', '^all', '') OR to_id IS NULL)
                       AND (channel = 0 OR channel IS NULL)
                 """).fetchone()[0]
                 
-                if max_id and state["broadcast_last_id"] > max_id:
-                    state["broadcast_last_id"] = max_id
+                if count == 0:
+                    state["broadcast_last_id"] = 0
                     updated = True
-                    debug_print(f"🔄 Broadcast: last_id скорректирован -> {max_id}")
-        
-        # Проверяем каналы
-        channels_copy = list(state.get("channels", {}).items())
-        for channel_id, last_id in channels_copy:
-            channel_num = int(channel_id)
-            # Проверяем, есть ли сообщения в канале
-            count = cursor.execute("""
-                SELECT COUNT(*) FROM messages WHERE channel = ?
-            """, (channel_num,)).fetchone()[0]
+                    debug_print("🔄 Broadcast: сброшен last_id (нет сообщений)")
+                else:
+                    max_id = cursor.execute("""
+                        SELECT MAX(id) FROM messages 
+                        WHERE (to_id IN ('broadcast', '^all', '') OR to_id IS NULL)
+                          AND (channel = 0 OR channel IS NULL)
+                    """).fetchone()[0]
+                    
+                    if max_id and state["broadcast_last_id"] > max_id:
+                        state["broadcast_last_id"] = max_id
+                        updated = True
+                        debug_print(f"🔄 Broadcast: last_id скорректирован -> {max_id}")
             
-            if count == 0:
-                del state["channels"][channel_id]
-                updated = True
-                debug_print(f"🔄 Канал #{channel_num}: удален из состояния (нет сообщений)")
-            else:
-                # Проверяем, что last_id не больше максимального ID
-                max_id = cursor.execute("""
-                    SELECT MAX(id) FROM messages WHERE channel = ?
+            channels_copy = list(state.get("channels", {}).items())
+            for channel_id, last_id in channels_copy:
+                channel_num = int(channel_id)
+                count = cursor.execute("""
+                    SELECT COUNT(*) FROM messages WHERE channel = ?
                 """, (channel_num,)).fetchone()[0]
                 
-                if max_id and last_id > max_id:
-                    state["channels"][channel_id] = max_id
+                if count == 0:
+                    del state["channels"][channel_id]
                     updated = True
-                    debug_print(f"🔄 Канал #{channel_num}: last_id скорректирован -> {max_id}")
-        
-        # Проверяем личные чаты
-        private_copy = list(state.get("private", {}).items())
-        for node_id, last_id in private_copy:
-            if not node_id:
-                continue
-            # Проверяем, есть ли сообщения от этого узла
-            count = cursor.execute("""
-                SELECT COUNT(*) FROM messages 
-                WHERE (from_id = ? OR to_id = ?)
-                  AND (channel = 0 OR channel IS NULL)
-                  AND outgoing = 0
-            """, (node_id, node_id)).fetchone()[0]
+                    debug_print(f"🔄 Канал #{channel_num}: удален из состояния (нет сообщений)")
+                else:
+                    max_id = cursor.execute("""
+                        SELECT MAX(id) FROM messages WHERE channel = ?
+                    """, (channel_num,)).fetchone()[0]
+                    
+                    if max_id and last_id > max_id:
+                        state["channels"][channel_id] = max_id
+                        updated = True
+                        debug_print(f"🔄 Канал #{channel_num}: last_id скорректирован -> {max_id}")
             
-            if count == 0:
-                del state["private"][node_id]
-                updated = True
-                debug_print(f"🔄 Личный чат {node_id}: удален из состояния (нет сообщений)")
-            else:
-                # Проверяем, что last_id не больше максимального ID
-                max_id = cursor.execute("""
-                    SELECT MAX(id) FROM messages 
+            private_copy = list(state.get("private", {}).items())
+            for node_id, last_id in private_copy:
+                if not node_id:
+                    continue
+                    
+                count = cursor.execute("""
+                    SELECT COUNT(*) FROM messages 
                     WHERE (from_id = ? OR to_id = ?)
                       AND (channel = 0 OR channel IS NULL)
                       AND outgoing = 0
                 """, (node_id, node_id)).fetchone()[0]
                 
-                if max_id and last_id > max_id:
-                    state["private"][node_id] = max_id
+                if count == 0:
+                    del state["private"][node_id]
                     updated = True
-                    debug_print(f"🔄 Личный чат {node_id}: last_id скорректирован -> {max_id}")
-        
-        # Дополнительная проверка: удаляем дубликаты и некорректные записи
-        # Очищаем None значения
-        if None in state.get("private", {}):
-            del state["private"][None]
-            updated = True
-        
-        conn.close()
-        
-        if updated:
-            save_bot_state(state)
-            debug_print("✅ Полная синхронизация состояния бота выполнена")
-        
-        return updated
-    except Exception as e:
-        debug_print(f"Ошибка синхронизации состояния бота: {e}")
-        import traceback
-        traceback.print_exc()
-        return False
+                    debug_print(f"🔄 Личный чат {node_id}: удален из состояния (нет сообщений)")
+                else:
+                    max_id = cursor.execute("""
+                        SELECT MAX(id) FROM messages 
+                        WHERE (from_id = ? OR to_id = ?)
+                          AND (channel = 0 OR channel IS NULL)
+                          AND outgoing = 0
+                    """, (node_id, node_id)).fetchone()[0]
+                    
+                    if max_id and last_id > max_id:
+                        state["private"][node_id] = max_id
+                        updated = True
+                        debug_print(f"🔄 Личный чат {node_id}: last_id скорректирован -> {max_id}")
+            
+            if None in state.get("private", {}):
+                del state["private"][None]
+                updated = True
+            
+            conn.close()
+            
+            if updated:
+                save_bot_state(state)
+                debug_print("✅ Полная синхронизация состояния бота выполнена")
+            
+            return updated
+            
+        except sqlite3.OperationalError as e:
+            debug_print(f"Ошибка БД при синхронизации (попытка {attempt + 1}/{MAX_RETRIES}): {e}")
+            if attempt < MAX_RETRIES - 1:
+                time.sleep(RETRY_DELAY)
+            else:
+                return False
+        except Exception as e:
+            debug_print(f"Ошибка синхронизации состояния бота: {e}")
+            if DEBUG:
+                import traceback
+                traceback.print_exc()
+            return False
+    
+    return False
 
-def remove_node_from_bot_state(node_id):
-    """
-    Удаляет узел из состояния бота (при удалении узла из БД)
-    Возвращает True если были изменения
-    """
+
+def remove_node_from_bot_state(node_id: str) -> bool:
+    """Удаляет узел из состояния бота"""
     try:
         state = load_bot_state()
         updated = False
         
-        # Удаляем из private чатов
         if node_id in state.get("private", {}):
             del state["private"][node_id]
             updated = True
@@ -281,11 +444,9 @@ def remove_node_from_bot_state(node_id):
         debug_print(f"Ошибка удаления узла из состояния бота: {e}")
         return False
 
-def remove_nodes_from_bot_state(node_ids):
-    """
-    Удаляет несколько узлов из состояния бота
-    Возвращает количество удаленных узлов из состояния
-    """
+
+def remove_nodes_from_bot_state(node_ids: List[str]) -> int:
+    """Удаляет несколько узлов из состояния бота"""
     try:
         state = load_bot_state()
         updated = False
@@ -307,27 +468,26 @@ def remove_nodes_from_bot_state(node_ids):
         debug_print(f"Ошибка удаления узлов из состояния бота: {e}")
         return 0
 
-def cleanup_bot_state():
-    """
-    Очищает состояние бота от несуществующих узлов
-    Выполняет синхронизацию между bot_state.json и БД
-    """
+
+def cleanup_bot_state() -> bool:
+    """Очищает состояние бота от несуществующих узлов"""
+    if not is_db_available():
+        debug_print("БД недоступна, пропускаем очистку")
+        return False
+    
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = sqlite3.connect(DB_PATH, timeout=10.0)
         cursor = conn.cursor()
         
-        # Получаем список существующих узлов из БД
         existing_nodes = set()
         rows = cursor.execute("SELECT node_id FROM nodes WHERE node_id IS NOT NULL AND node_id != ''").fetchall()
         for row in rows:
             if row[0]:
                 existing_nodes.add(row[0])
         
-        # Загружаем состояние бота
         state = load_bot_state()
         updated = False
         
-        # Удаляем несуществующие узлы из private чатов
         private_copy = list(state.get("private", {}).keys())
         for node_id in private_copy:
             if node_id not in existing_nodes:
@@ -345,12 +505,17 @@ def cleanup_bot_state():
         debug_print(f"Ошибка очистки состояния бота: {e}")
         return False
 
-def get_short_node_name(node_id):
+
+def get_short_node_name(node_id: str) -> str:
     """Возвращает короткое имя узла"""
     if not node_id:
         return node_id
+    
+    if not is_db_available():
+        return node_id[-4:] if len(node_id) > 4 else node_id
+    
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = sqlite3.connect(DB_PATH, timeout=5.0)
         row = conn.execute("SELECT short_name, long_name FROM nodes WHERE node_id=?", (node_id,)).fetchone()
         conn.close()
         if row:
@@ -363,20 +528,33 @@ def get_short_node_name(node_id):
         debug_print(f"get_short_node_name error: {e}")
         return node_id[-4:] if len(node_id) > 4 else node_id
 
-def wait_for_traceroute(node_id, timeout=30):
+
+def wait_for_traceroute(node_id: str, timeout: int = 30) -> Optional[Dict[str, Any]]:
     """Ожидает появления traceroute от указанного узла."""
     start_time = time.time()
+    # ts в БД локальный (datetime.now()), а datetime('now') в SQLite — UTC.
+    # Сравниваем с локальным cutoff, иначе старые записи выглядят «свежими».
+    cutoff = (datetime.now() - timedelta(seconds=timeout)).isoformat(timespec='seconds')
+    
     while time.time() - start_time < timeout:
+        if not _bot_running:
+            return None
+        
         try:
-            conn = sqlite3.connect(DB_PATH)
+            if not is_db_available():
+                time.sleep(1)
+                continue
+            
+            conn = sqlite3.connect(DB_PATH, timeout=5.0)
             conn.row_factory = sqlite3.Row
             row = conn.execute("""
                 SELECT route, ts, hops, from_id, to_id
                 FROM traceroutes 
                 WHERE (from_id=? OR to_id=?)
-                  AND ts > datetime('now', ? || ' seconds')
+                  AND success=1
+                  AND ts > ?
                 ORDER BY ts DESC LIMIT 1
-            """, (node_id, node_id, f'-{timeout}')).fetchone()
+            """, (node_id, node_id, cutoff)).fetchone()
             conn.close()
             
             if row:
@@ -396,59 +574,95 @@ def wait_for_traceroute(node_id, timeout=30):
                     return dict(row)
         except Exception as e:
             debug_print(f"wait_for_traceroute error: {e}")
+        
         time.sleep(1)
+    
     return None
 
-def get_traceroute_info_from_row(row):
-    """Форматирует информацию о traceroute из записи БД в читаемый текст."""
+
+def _format_traceroute_leg(route) -> tuple:
+    """Возвращает (текст маршрута, число промежуточных хопов).
+
+    Показываем промежуточные узлы отдельно для каждого направления.
+    Длинные маршруты сокращаем, чтобы ответ бота с обеими строками
+    ДО/ОТ укладывался в лимит Meshtastic (200 байт UTF-8).
+    """
+    if not route:
+        return 'нет данных', 0
+    intermediate = route[1:-1] if len(route) > 2 else []
+    if not intermediate:
+        return 'прямо', 0
+    names = [get_short_node_name(node)[:6] for node in intermediate]
+    if len(names) > 4:
+        names = names[:4] + ['…']
+    return ' → '.join(names), len(intermediate)
+
+
+def get_traceroute_info_from_row(row: Optional[Dict[str, Any]]) -> str:
+    """Форматирует информацию о traceroute из записи БД.
+
+    Возвращает две строки — маршрут ДО и ОТ с числом хопов в каждой,
+    чтобы сообщение бота было компактным (2-3 строки) и информативным.
+    """
     if not row:
         return "❌ Данные traceroute не получены (таймаут 30 сек). Попробуйте отправить команду еще раз."
     
     try:
         route_data = row['route']
         if isinstance(route_data, str):
-            route_data = json.loads(route_data)
-        
-        ts = row['ts']
+            try:
+                route_data = json.loads(route_data)
+            except:
+                pass
         
         if isinstance(route_data, dict):
-            route_to = route_data.get('to', [])
-            if route_to:
-                intermediate = route_to[1:-1] if len(route_to) > 2 else []
-                if intermediate:
-                    route_str = ' → '.join([get_short_node_name(node) for node in intermediate])
-                    return f"📡 Маршрут через: {route_str}\n📊 Хопов: {len(intermediate)}\n🕐 Время: {ts}"
-                else:
-                    return f"📡 Прямое соединение\n📊 Хопов: 0\n🕐 Время: {ts}"
-            
-            route_from = route_data.get('from', [])
-            if route_from:
-                intermediate = route_from[1:-1] if len(route_from) > 2 else []
-                if intermediate:
-                    route_str = ' → '.join([get_short_node_name(node) for node in intermediate])
-                    return f"📡 Маршрут обратно через: {route_str}\n📊 Хопов: {len(intermediate)}\n🕐 Время: {ts}"
-                else:
-                    return f"📡 Прямое соединение обратно\n📊 Хопов: 0\n🕐 Время: {ts}"
-        
+            route_to = route_data.get('to') or []
+            route_from = route_data.get('from') or []
         elif isinstance(route_data, list) and len(route_data) > 0:
-            intermediate = route_data[1:-1] if len(route_data) > 2 else []
-            if intermediate:
-                route_str = ' → '.join([get_short_node_name(node) for node in intermediate])
-                return f"📡 Маршрут через: {route_str}\n📊 Хопов: {len(intermediate)}\n🕐 Время: {ts}"
-            else:
-                return f"📡 Прямое соединение\n📊 Хопов: 0\n🕐 Время: {ts}"
+            route_to = route_data
+            route_from = list(reversed(route_data))
+        else:
+            return "📡 Маршрут найден"
         
-        return "📡 Маршрут найден"
+        to_text, to_hops = _format_traceroute_leg(route_to)
+        from_text, from_hops = _format_traceroute_leg(route_from)
+        to_suffix = f" ({to_hops})" if to_text != 'нет данных' else ''
+        from_suffix = f" ({from_hops})" if from_text != 'нет данных' else ''
+        
+        return (
+            f"📡 ДО{to_suffix}: {to_text}\n"
+            f"📡 ОТ{from_suffix}: {from_text}"
+        )
     
     except Exception as e:
         debug_print(f"get_traceroute_info_from_row error: {e}")
         return "❌ Ошибка форматирования данных traceroute"
 
-def send_private_message(to_id, text):
+
+def send_broadcast_message(text: str) -> bool:
+    """Отправляет сообщение в общий чат (Broadcast)"""
+    try:
+        text = truncate_message_utf8(text, 200)
+        
+        req = Request(f"{API_URL}/send", 
+                     data=json.dumps({'text': text, 'dest': 'broadcast'}).encode(),
+                     method='POST')
+        req.add_header('Content-Type', 'application/json')
+        urlopen(req, timeout=30)
+        debug_print(f"Сообщение отправлено в Broadcast: {text[:50]}...")
+        return True
+    except URLError as e:
+        debug_print(f"Ошибка отправки в Broadcast (сеть): {e}")
+        return False
+    except Exception as e:
+        debug_print(f"Ошибка отправки в Broadcast: {e}")
+        return False
+
+
+def send_private_message(to_id: str, text: str) -> bool:
     """Отправляет приватное сообщение узлу"""
     try:
-        if len(text) > 200:
-            text = text[:190] + "..."
+        text = truncate_message_utf8(text, 200)
         
         req = Request(f"{API_URL}/send", 
                      data=json.dumps({'text': text, 'dest': to_id}).encode(),
@@ -457,15 +671,18 @@ def send_private_message(to_id, text):
         urlopen(req, timeout=30)
         debug_print(f"Сообщение отправлено {to_id}: {text[:50]}...")
         return True
+    except URLError as e:
+        debug_print(f"Ошибка отправки сообщения (сеть): {e}")
+        return False
     except Exception as e:
         debug_print(f"Ошибка отправки сообщения: {e}")
         return False
 
-def send_channel_message(channel_num, text):
+
+def send_channel_message(channel_num: int, text: str) -> bool:
     """Отправляет сообщение в канал"""
     try:
-        if len(text) > 200:
-            text = text[:190] + "..."
+        text = truncate_message_utf8(text, 200)
         
         req = Request(f"{API_URL}/send", 
                      data=json.dumps({'text': text, 'dest': f"#{channel_num}"}).encode(),
@@ -474,28 +691,53 @@ def send_channel_message(channel_num, text):
         urlopen(req, timeout=30)
         debug_print(f"Сообщение отправлено в канал #{channel_num}: {text[:50]}...")
         return True
+    except URLError as e:
+        debug_print(f"Ошибка отправки в канал (сеть): {e}")
+        return False
     except Exception as e:
         debug_print(f"Ошибка отправки в канал: {e}")
         return False
 
-def request_traceroute(node_id):
-    """Запрашивает traceroute к узлу"""
+
+def request_traceroute(node_id: str):
+    """Запрашивает traceroute к узлу. Возвращает (ok, retry_after_seconds)."""
     try:
         req = Request(f"{API_URL}/traceroute",
                      data=json.dumps({'dest': node_id}).encode(),
                      method='POST')
         req.add_header('Content-Type', 'application/json')
-        urlopen(req, timeout=30)
+        with urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read() or b'{}')
+        if not data.get('ok'):
+            retry_after = int(data.get('retry_after') or 0)
+            debug_print(f"Traceroute к {node_id} отклонён, повторить через {retry_after} с")
+            return False, retry_after
         debug_print(f"Traceroute запрошен для {node_id}")
-        return True
+        return True, 0
+    except HTTPError as e:
+        retry_after = 0
+        try:
+            data = json.loads(e.read() or b'{}')
+            retry_after = int(data.get('retry_after') or 0)
+        except Exception:
+            pass
+        debug_print(f"Traceroute к {node_id} отклонён (HTTP {e.code}), повторить через {retry_after} с")
+        return False, retry_after
+    except URLError as e:
+        debug_print(f"Ошибка запроса traceroute (сеть): {e}")
+        return False, 0
     except Exception as e:
         debug_print(f"Ошибка запроса traceroute: {e}")
-        return False
+        return False, 0
 
-def get_bot_uptime():
+
+def get_bot_uptime() -> str:
     """Возвращает время работы бота в формате Xд Xч Xм"""
+    if not is_db_available():
+        return "неизвестно"
+    
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = sqlite3.connect(DB_PATH, timeout=5.0)
         row = conn.execute("""
             SELECT ts FROM messages 
             WHERE outgoing=1 AND (to_id='broadcast' OR to_id IS NULL)
@@ -520,7 +762,8 @@ def get_bot_uptime():
         debug_print(f"get_bot_uptime error: {e}")
     return "неизвестно"
 
-def process_message(msg):
+
+def process_message(msg: Dict[str, Any]) -> Optional[str]:
     """
     Обрабатывает сообщение из любого чата (broadcast, channel, private)
     """
@@ -529,14 +772,12 @@ def process_message(msg):
         if not bot_config.get('enabled', True):
             return None
         
-        # Определяем тип чата
         channel = msg.get('channel', 0)
         to_id = msg.get('to_id', '')
         is_broadcast = (to_id in ('broadcast', '^all', '') or to_id is None) and channel == 0
         is_channel = channel > 0
         is_private = not is_broadcast and not is_channel
         
-        # Проверяем включен ли бот для этого типа чата
         if is_broadcast and not bot_config.get('enabled_in_broadcast', True):
             debug_print("Бот выключен для Broadcast чата")
             return None
@@ -553,56 +794,68 @@ def process_message(msg):
         if not text or not from_id:
             return None
         
-        # Игнорируем слишком длинные сообщения
         if len(text) > 50:
             debug_print(f"Сообщение слишком длинное для команды: {text[:50]}...")
             return None
         
-        # Удаляем точку/восклицательный знак в конце
         clean_text = text.rstrip('.!?').strip()
         
-        # Игнорируем сообщения с пробелами
         if ' ' in clean_text or len(clean_text.split()) > 1:
             debug_print(f"Игнорируем сообщение с несколькими словами: '{text}'")
             return None
         
-        # Проверяем правила
         for rule_name, rule_data in bot_config.get('rules', {}).items():
             if not rule_data.get('enabled', True):
                 continue
             
-            if clean_text.lower() == rule_name.lower():
+            rule_key = str(rule_name).strip().casefold()
+            if clean_text.casefold() == rule_key:
+                chat_target = "broadcast" if is_broadcast else "channels" if is_channel else "private"
+                if not rule_data.get(REPLY_TARGET_FIELDS[chat_target], True):
+                    debug_print(f"Правило '{rule_name}' выключено для чата '{chat_target}'")
+                    continue
+                
                 chat_type_str = "Broadcast" if is_broadcast else f"канал #{channel}" if is_channel else "личное сообщение"
                 debug_print(f"Сработало правило '{rule_name}' для {from_id} в {chat_type_str}")
                 
-                # Обработка ping с traceroute
-                if rule_name.lower() in ('ping', 'ping'):
-                    request_traceroute(from_id)
-                    debug_print(f"Ожидаем данные traceroute от {from_id}...")
-                    
-                    traceroute_row = wait_for_traceroute(from_id, timeout=30)
-                    
-                    if traceroute_row:
-                        traceroute_info = get_traceroute_info_from_row(traceroute_row)
-                        debug_print(f"Получены данные traceroute для {from_id}")
+                if rule_key == 'ping':
+                    sent, retry_after = request_traceroute(from_id)
+                    traceroute_time = format_timestamp(datetime.now().isoformat(timespec='seconds'))
+                    if sent:
+                        debug_print(f"Ожидаем данные traceroute от {from_id}...")
+                        traceroute_row = wait_for_traceroute(from_id, timeout=30)
+                        if traceroute_row:
+                            traceroute_info = get_traceroute_info_from_row(traceroute_row)
+                            traceroute_time = format_timestamp(traceroute_row.get('ts', '')) or traceroute_time
+                            debug_print(f"Получены данные traceroute для {from_id}")
+                        else:
+                            traceroute_info = "❌ Данные traceroute не получены (таймаут 30 сек). Попробуйте отправить команду еще раз."
+                            debug_print(f"Таймаут ожидания traceroute для {from_id}")
                     else:
-                        traceroute_info = "❌ Данные traceroute не получены (таймаут 30 сек). Попробуйте отправить команду еще раз."
-                        debug_print(f"Таймаут ожидания traceroute для {from_id}")
+                        wait_s = retry_after or 30
+                        traceroute_info = (
+                            f"⏳ Traceroute отложен: прошивка разрешает не чаще одного раза "
+                            f"в 30 секунд. Повторите через {wait_s} с."
+                        )
+                        debug_print(f"Traceroute к {from_id} не отправлен, ждать {wait_s} с")
                     
-                    response = rule_data.get('response_template', '🏓 Pong!').format(route_info=traceroute_info)
+                    response = rule_data.get('response_template', '🏓 Pong!').format(
+                        route_info=traceroute_info,
+                        time=traceroute_time,
+                    )
                 
-                elif rule_name.lower() == 'status':
+                elif rule_key == 'status':
                     uptime = get_bot_uptime()
                     response = rule_data.get('response_template', '📊 Статус бота: активен').format(uptime=uptime)
                 
                 else:
                     response = rule_data.get('response_template', '🤖 Команда получена')
                 
-                if len(response) > 200:
-                    response = response[:190] + "..."
+                response = truncate_message_utf8(response, 200)
                 
-                # Отправляем ответ в зависимости от типа чата
-                if is_channel:
+                if is_broadcast:
+                    send_broadcast_message(response)
+                elif is_channel:
                     send_channel_message(channel, response)
                 else:
                     send_private_message(from_id, response)
@@ -614,45 +867,65 @@ def process_message(msg):
     
     except Exception as e:
         debug_print(f"process_message error: {e}")
+        if DEBUG:
+            import traceback
+            traceback.print_exc()
         return None
+
+
+def stop_bot():
+    """Останавливает бота"""
+    global _bot_running
+    _bot_running = False
+    debug_print("Бот остановлен по запросу")
+
 
 def bot_worker():
     """Фоновый поток бота, обрабатывающий новые сообщения из разных чатов"""
+    global _bot_running
+    
     state = load_bot_state()
     debug_print(f"Бот запущен. Состояние: broadcast={state.get('broadcast_last_id', 0)}, "
                 f"channels={len(state.get('channels', {}))}, private={len(state.get('private', {}))}")
     
-    # Периодическая очистка состояния от несуществующих узлов (раз в час)
     last_cleanup = time.time()
     cleanup_interval = 3600  # 1 час
     
-    # Периодическая полная синхронизация (раз в сутки)
     last_full_sync = time.time()
     full_sync_interval = 86400  # 24 часа
     
-    while True:
+    error_count = 0
+    max_error_delay = 60
+    
+    while _bot_running:
         try:
-            conn = sqlite3.connect(DB_PATH)
+            if _state_reload_requested.is_set():
+                state = load_bot_state()
+                _state_reload_requested.clear()
+                debug_print("🔄 Состояние бота перезагружено после сброса")
+
+            if not is_db_available():
+                debug_print("⚠️ База данных недоступна, ожидание...")
+                time.sleep(5)
+                continue
+            
+            conn = sqlite3.connect(DB_PATH, timeout=10.0)
             conn.row_factory = sqlite3.Row
             
-            # Периодическая очистка состояния
             current_time = time.time()
             if current_time - last_cleanup > cleanup_interval:
                 cleanup_bot_state()
                 last_cleanup = current_time
             
-            # Периодическая полная синхронизация
             if current_time - last_full_sync > full_sync_interval:
                 full_sync_bot_state()
                 last_full_sync = current_time
-                # Перезагружаем состояние после синхронизации
                 state = load_bot_state()
             
-            # Получаем НОВЫЕ сообщения из всех чатов
-            # Для каждого типа чата используем свой last_id
+            error_count = 0
+            
             bot_config = load_bot_config()
             
-            # 1. Broadcast сообщения
             if bot_config.get('enabled_in_broadcast', True):
                 last_id = state.get("broadcast_last_id", 0)
                 rows = conn.execute("""
@@ -667,18 +940,19 @@ def bot_worker():
                 
                 max_id = last_id
                 for row in rows:
+                    if not _bot_running:
+                        break
                     msg = dict(row)
-                    if msg.get('channel', 0) == 0:
+                    if (msg.get('channel') or 0) == 0:
                         process_message(msg)
                     if msg['id'] > max_id:
                         max_id = msg['id']
                 
                 if max_id > last_id:
+                    save_bot_offset('broadcast', '', max_id)
                     state["broadcast_last_id"] = max_id
-                    save_bot_state(state)
                     debug_print(f"Broadcast состояние обновлено: last_id={max_id}")
             
-            # 2. Сообщения из каналов (если включено)
             if bot_config.get('enabled_in_channels', True):
                 channel_rows = conn.execute("""
                     SELECT DISTINCT channel FROM messages 
@@ -686,6 +960,8 @@ def bot_worker():
                 """).fetchall()
                 
                 for channel_row in channel_rows:
+                    if not _bot_running:
+                        break
                     channel_num = channel_row['channel']
                     last_id = state.get("channels", {}).get(str(channel_num), 0)
                     
@@ -700,6 +976,8 @@ def bot_worker():
                     
                     max_id = last_id
                     for row in rows:
+                        if not _bot_running:
+                            break
                         msg = dict(row)
                         process_message(msg)
                         if msg['id'] > max_id:
@@ -708,13 +986,11 @@ def bot_worker():
                     if max_id > last_id:
                         if "channels" not in state:
                             state["channels"] = {}
+                        save_bot_offset('channels', str(channel_num), max_id)
                         state["channels"][str(channel_num)] = max_id
-                        save_bot_state(state)
                         debug_print(f"Канал #{channel_num} состояние обновлено: last_id={max_id}")
             
-            # 3. Личные сообщения (если включено)
             if bot_config.get('enabled_in_private', False):
-                # Получаем уникальных отправителей личных сообщений
                 private_senders = conn.execute("""
                     SELECT DISTINCT from_id FROM messages 
                     WHERE outgoing=0 
@@ -725,6 +1001,8 @@ def bot_worker():
                 """).fetchall()
                 
                 for sender_row in private_senders:
+                    if not _bot_running:
+                        break
                     from_id = sender_row['from_id']
                     if not from_id:
                         continue
@@ -744,6 +1022,8 @@ def bot_worker():
                     
                     max_id = last_id
                     for row in rows:
+                        if not _bot_running:
+                            break
                         msg = dict(row)
                         process_message(msg)
                         if msg['id'] > max_id:
@@ -752,98 +1032,146 @@ def bot_worker():
                     if max_id > last_id:
                         if "private" not in state:
                             state["private"] = {}
+                        save_bot_offset('private', from_id, max_id)
                         state["private"][from_id] = max_id
-                        save_bot_state(state)
                         debug_print(f"Личный чат с {from_id} состояние обновлено: last_id={max_id}")
             
             conn.close()
-        
+            
+        except sqlite3.OperationalError as e:
+            debug_print(f"Ошибка БД в цикле бота: {e}")
+            error_count += 1
+            delay = min(2 ** error_count, max_error_delay)
+            time.sleep(delay)
         except Exception as e:
             debug_print(f"Ошибка в цикле бота: {e}")
-            import traceback
-            traceback.print_exc()
+            if DEBUG:
+                import traceback
+                traceback.print_exc()
+            error_count += 1
+            delay = min(2 ** error_count, max_error_delay)
+            time.sleep(delay)
         
-        time.sleep(2)
+        if _bot_running:
+            time.sleep(BOT_WORKER_INTERVAL)
+    
+    debug_print("🤖 Бот-воркер завершен")
 
-def start_bot():
+
+def start_bot() -> Optional[threading.Thread]:
     """Запускает бота в фоновом потоке"""
-    # Выполняем полную синхронизацию состояния при старте
+    global _bot_thread, _bot_running
+    
+    _bot_running = True
+    
     debug_print("🔄 Выполняем начальную синхронизацию состояния бота...")
     full_sync_bot_state()
     
-    # Выполняем очистку от несуществующих узлов
     cleanup_bot_state()
     
-    bot_thread = threading.Thread(target=bot_worker, daemon=True)
-    bot_thread.start()
+    _bot_thread = threading.Thread(target=bot_worker, daemon=True, name="bot_worker")
+    _bot_thread.start()
     debug_print("🤖 Бот запущен в фоновом потоке")
-    return bot_thread
+    return _bot_thread
 
-# API функции для дашборда
-def toggle_bot(enabled):
+
+def is_bot_running() -> bool:
+    """Проверяет, запущен ли бот"""
+    return _bot_running and _bot_thread is not None and _bot_thread.is_alive()
+
+
+def toggle_bot(enabled: bool) -> Dict[str, Any]:
     """Включает/выключает бота"""
     config = load_bot_config()
     config['enabled'] = enabled
     save_bot_config(config)
     return {'ok': True, 'enabled': enabled}
 
-def toggle_broadcast(enabled):
+
+def toggle_broadcast(enabled: bool) -> Dict[str, Any]:
     """Включает/выключает бота в Broadcast чате"""
     config = load_bot_config()
     config['enabled_in_broadcast'] = enabled
     save_bot_config(config)
     return {'ok': True, 'enabled_in_broadcast': enabled}
 
-def toggle_channels(enabled):
+
+def toggle_channels(enabled: bool) -> Dict[str, Any]:
     """Включает/выключает бота в приватных каналах"""
     config = load_bot_config()
     config['enabled_in_channels'] = enabled
     save_bot_config(config)
     return {'ok': True, 'enabled_in_channels': enabled}
 
-def toggle_private(enabled):
+
+def toggle_private(enabled: bool) -> Dict[str, Any]:
     """Включает/выключает бота в личных сообщениях"""
     config = load_bot_config()
     config['enabled_in_private'] = enabled
     save_bot_config(config)
     return {'ok': True, 'enabled_in_private': enabled}
 
-def toggle_rule(rule_name, enabled):
-    """Включает/выключает правило бота"""
+
+def toggle_rule(rule_name: str, enabled: bool) -> Dict[str, Any]:
+    """Включает/выключает правило бота (во всех регистрациях имени)."""
     config = load_bot_config()
-    if rule_name in config.get('rules', {}):
-        config['rules'][rule_name]['enabled'] = enabled
+    rules = config.get('rules', {})
+    matched = [key for key in rules if key.casefold() == str(rule_name).strip().casefold()]
+    if matched:
+        for key in matched:
+            rules[key]['enabled'] = enabled
         save_bot_config(config)
         return {'ok': True}
     return {'ok': False, 'error': 'rule not found'}
 
-def get_bot_config():
+
+def set_rule_target(rule_name: str, target: str, enabled: bool = True) -> Dict[str, Any]:
+    """Включает/выключает ответ правила в одном из трёх чатов."""
+    field = REPLY_TARGET_FIELDS.get(target)
+    if not field:
+        return {'ok': False, 'error': 'invalid target'}
+    config = load_bot_config()
+    rules = config.get('rules', {})
+    matched = [key for key in rules if key.casefold() == str(rule_name).strip().casefold()]
+    if not matched:
+        return {'ok': False, 'error': 'rule not found'}
+    for key in matched:
+        rules[key][field] = bool(enabled)
+    save_bot_config(config)
+    return {'ok': True, 'target': target, field: bool(enabled)}
+
+
+def get_bot_config() -> Dict[str, Any]:
     """Возвращает текущую конфигурацию бота"""
     config = load_bot_config()
-    # Добавляем статистику по состояниям
     state = load_bot_state()
     config['state'] = {
         'broadcast_last_id': state.get('broadcast_last_id', 0),
         'channels_count': len(state.get('channels', {})),
         'private_count': len(state.get('private', {}))
     }
+    config['running'] = is_bot_running()
     return config
 
-def reset_bot(chat_type="broadcast", chat_id=None):
+
+def reset_bot(chat_type: str = "broadcast", chat_id: Optional[str] = None) -> Dict[str, Any]:
     """API функция для сброса состояния бота"""
     return reset_bot_state(chat_type, chat_id)
 
-def get_bot_state():
+
+def get_bot_state() -> Dict[str, Any]:
     """Возвращает текущее состояние бота"""
     return load_bot_state()
 
-def sync_bot_state():
+
+def sync_bot_state() -> bool:
     """API функция для ручной синхронизации состояния бота"""
     return full_sync_bot_state()
 
+
 if __name__ == '__main__':
     print("=" * 50)
-    print("🤖 Meshtastic Bot Module v2.6")
+    print("🤖 Meshtastic Bot Module v2.7")
     print("=" * 50)
     print("Функции:")
     print("  - full_sync_bot_state() - полная синхронизация с БД")
@@ -851,6 +1179,8 @@ if __name__ == '__main__':
     print("  - remove_nodes_from_bot_state(node_ids) - удалить несколько узлов")
     print("  - cleanup_bot_state() - очистка от несуществующих узлов")
     print("  - sync_bot_state() - ручная синхронизация")
+    print("  - stop_bot() - остановка бота")
+    print("  - is_bot_running() - проверка статуса")
     print("=" * 50)
     
     start_bot()
@@ -858,4 +1188,8 @@ if __name__ == '__main__':
         while True:
             time.sleep(1)
     except KeyboardInterrupt:
-        print("\n⏹ Bot stopped")
+        print("\n⏹ Остановка бота...")
+        stop_bot()
+        if _bot_thread:
+            _bot_thread.join(timeout=3)
+        print("✅ Бот остановлен")

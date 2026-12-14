@@ -1,0 +1,6 @@
+{
+  "auto_update": false,
+  "check_on_start": true,
+  "check_interval_hours": 24,
+  "backup_keep": 3
+}
