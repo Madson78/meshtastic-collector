@@ -304,6 +304,10 @@ def is_interface_online() -> bool:
             iface = iface_ref[0] if iface_ref else None
         if iface is None:
             return False
+        # Во время внутреннего реконнекта TCPInterface._startConfig() временно
+        # сбрасывает myInfo в None, хотя isConnected может оставаться установленным.
+        if hasattr(iface, 'myInfo') and getattr(iface, 'myInfo', None) is None:
+            return False
         connected = getattr(iface, 'isConnected', None)
         if connected is not None and hasattr(connected, 'is_set'):
             return connected.is_set()
@@ -337,7 +341,7 @@ def wait_for_interface_reconnect(timeout: float = 120,
         online = is_interface_online()
         if current is None or not online:
             saw_offline = True
-        elif saw_offline and (previous_interface is None or current is not previous_interface):
+        elif saw_offline or (previous_interface is not None and current is not previous_interface):
             return True
         time.sleep(0.1)
     return False

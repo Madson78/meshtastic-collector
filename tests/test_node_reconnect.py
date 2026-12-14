@@ -49,6 +49,21 @@ class ReconnectTests(unittest.TestCase):
         self.assertTrue(node_utils.wait_for_interface_reconnect(2, old))
         self.assertIsNot(self.holder[0], old)
 
+    def test_same_interface_recovers_after_offline(self):
+        # Внутренний TCPInterface._reconnect() переподключает тот же объект
+        # интерфейса: myInfo временно None (offline), затем восстанавливается.
+        old = self.holder[0]
+
+        def reboot():
+            time.sleep(0.15)
+            self.online[0] = False
+            time.sleep(0.35)
+            self.online[0] = True
+
+        threading.Thread(target=reboot, daemon=True).start()
+        self.assertTrue(node_utils.wait_for_interface_reconnect(2, old))
+        self.assertIs(self.holder[0], old)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
