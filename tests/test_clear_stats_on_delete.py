@@ -144,6 +144,7 @@ class ClearStatsOnDeleteTests(unittest.TestCase):
         try:
             handler = Handler('/api/nodes/delete', {
                 'node_ids': [MY_ID, OTHER_ID], 'remove_from_device': True, 'clear_stats': True,
+                'force_reset_nodedb': True,
             })
             handler.do_POST()
             result = json.loads(handler.wfile.getvalue().decode())
@@ -152,6 +153,7 @@ class ClearStatsOnDeleteTests(unittest.TestCase):
 
         self.assertEqual(handler.status, 200)
         self.assertEqual(captured['body']['clear_stats'], True)
+        self.assertEqual(captured['body']['force_reset_nodedb'], True)
         self.assertEqual(captured['body']['node_ids'], [MY_ID, OTHER_ID])
         self.assertEqual(result['stats_cleared'], True)
         self.assertEqual(result['reset_node_db'], True)
@@ -159,6 +161,50 @@ class ClearStatsOnDeleteTests(unittest.TestCase):
         self.assertEqual(result['task_ids'], ['task-42'])
         self.assertEqual(result['details']['packets'], 3)
         self.assertEqual(result['details']['telemetry'], 4)
+
+    def test_force_reset_nodedb_used_even_without_device_snapshot(self):
+        calls = []
+        old_snapshot = api._get_device_node_snapshot
+        old_start_reset = api._start_node_db_reset
+        old_iface_ref = api.iface_ref
+        old_lock = api.interface_lock
+        api._get_device_node_snapshot = lambda: (set(), None)  # нода недоступна/перезагружается
+        api._start_node_db_reset = lambda task_id, ids: calls.append((task_id, list(ids)))
+        api.iface_ref = []
+        api.interface_lock = threading.Lock()
+
+        class Handler(api.ApiHandler):
+            def __init__(self, path, body=None):
+                self.path = path
+                raw = json.dumps(body or {}).encode()
+                self.headers = {'Content-Length': str(len(raw))}
+                self.rfile = io.BytesIO(raw)
+                self.result = None
+
+            def _json(self, data, code=200):
+                self.result = (data, code)
+                return data
+
+        try:
+            h = Handler('/api/nodes/delete', {
+                'node_ids': [OTHER_ID],
+                'remove_from_device': True,
+                'force_reset_nodedb': True,
+            })
+            h._handle_nodes_delete()
+            data, code = h.result
+        finally:
+            api._get_device_node_snapshot = old_snapshot
+            api._start_node_db_reset = old_start_reset
+            api.iface_ref = old_iface_ref
+            api.interface_lock = old_lock
+
+        self.assertEqual(code, 200)
+        self.assertTrue(data['ok'])
+        self.assertTrue(data['reset_node_db'])
+        self.assertTrue(data['async'])
+        self.assertEqual(len(calls), 1, '--reset-nodedb должен запускаться даже без снимка устройства')
+        self.assertEqual(calls[0][1], [OTHER_ID])
 
 
 if __name__ == '__main__':

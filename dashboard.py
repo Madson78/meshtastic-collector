@@ -980,8 +980,9 @@ class Handler(BaseHTTPRequestHandler):
             node_ids = body.get('node_ids', [])
             remove_from_device = body.get('remove_from_device', True)
             clear_stats = bool(body.get('clear_stats', False))
+            force_reset_nodedb = bool(body.get('force_reset_nodedb', False))
             
-            print(f"[DASH] 🗑️ Удаление {len(node_ids)} узлов, remove_from_device={remove_from_device}, clear_stats={clear_stats}")
+            print(f"[DASH] 🗑️ Удаление {len(node_ids)} узлов, remove_from_device={remove_from_device}, clear_stats={clear_stats}, force_reset_nodedb={force_reset_nodedb}")
             
             if not node_ids:
                 self._json({'ok': False, 'error': 'no node_ids'}, 400)
@@ -1003,6 +1004,7 @@ class Handler(BaseHTTPRequestHandler):
                                      'node_ids': chunk,
                                      'remove_from_device': remove_from_device,
                                      'clear_stats': clear_stats,
+                                     'force_reset_nodedb': force_reset_nodedb,
                                  }).encode(),
                                  method='POST')
                     req.add_header('Content-Type', 'application/json')

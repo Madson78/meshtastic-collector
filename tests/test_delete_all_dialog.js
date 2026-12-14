@@ -91,8 +91,9 @@ function makeSandbox() {
     sandbox.updateNodeCount = () => {};
     sandbox.loadUnreadCounts = () => {};
 
-    sandbox.deleteSelectedNodes(true, true, true, true).then(() => {
+    sandbox.deleteSelectedNodes(true, true, true, true, true).then(() => {
         assert.strictEqual(capturedBody.clear_stats, true, 'запрос удаления всех нод должен очищать статистику');
+        assert.strictEqual(capturedBody.force_reset_nodedb, true, 'удаление всех нод должно использовать --reset-nodedb');
         assert.strictEqual(dialogs.length, 1, 'окно о завершении удаления из БД остаётся');
         assert.ok(dialogs[0].message.includes('Удалено 2 узлов'));
         assert.ok(dialogs[0].message.includes('Статистика очищена'));

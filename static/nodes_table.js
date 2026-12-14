@@ -110,7 +110,7 @@ function handleDeviceRemovalComplete(data) {
     }
 }
 
-async function deleteSelectedNodes(removeFromDevice = true, skipConfirm = false, suppressCompletionDialog = false, clearStats = false) {
+async function deleteSelectedNodes(removeFromDevice = true, skipConfirm = false, suppressCompletionDialog = false, clearStats = false, forceResetNodeDb = false) {
     const count = selectedNodes.size;
     if (count === 0) return;
 
@@ -166,7 +166,8 @@ async function deleteSelectedNodes(removeFromDevice = true, skipConfirm = false,
             body: JSON.stringify({ 
                 node_ids: nodesToDelete,
                 remove_from_device: removeFromDevice,
-                clear_stats: clearStats
+                clear_stats: clearStats,
+                force_reset_nodedb: forceResetNodeDb
             })
         });
         
@@ -384,7 +385,7 @@ async function confirmDeleteAllNodes() {
         return;
     }
     
-    await deleteSelectedNodes(true, true, true, true);
+    await deleteSelectedNodes(true, true, true, true, true);
 }
 
 function addBatchActionButtons() {

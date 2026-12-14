@@ -2213,8 +2213,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         node_ids = body.get('node_ids', [])
         remove_from_device = body.get('remove_from_device', True)
         clear_stats = bool(body.get('clear_stats', False))
+        force_reset_nodedb = bool(body.get('force_reset_nodedb', False))
         
-        print(f"[API] node_ids count={len(node_ids)}, remove_from_device={remove_from_device}, clear_stats={clear_stats}")
+        print(f"[API] node_ids count={len(node_ids)}, remove_from_device={remove_from_device}, clear_stats={clear_stats}, force_reset_nodedb={force_reset_nodedb}")
         
         if not node_ids:
             return self._json({'ok': False, 'error': 'no node_ids'}, 400)
@@ -2223,9 +2224,16 @@ class ApiHandler(BaseHTTPRequestHandler):
         if len(node_ids) > MAX_NODES_PER_DELETE:
             return self._json({'ok': False, 'error': f'Too many nodes to delete (max {MAX_NODES_PER_DELETE})'}, 400)
         
-        # 0. Если выбраны все удалённые узлы устройства — сбрасываем NodeDB одним вызовом
+        # 0. Если выбраны все удалённые узлы устройства — сбрасываем NodeDB одним вызовом.
+        # Кнопка «Удалить все ноды» передаёт force_reset_nodedb=True, чтобы
+        # --reset-nodedb использовался всегда, даже если снимок узлов устройства
+        # временно недоступен/не совпадает (например, во время перезагрузки ноды).
         device_ids, my_id = _get_device_node_snapshot()
-        reset_node_db = bool(remove_from_device and _should_reset_nodedb(node_ids, device_ids, my_id))
+        if remove_from_device and force_reset_nodedb:
+            reset_node_db = True
+            print("[API] ♻️ Принудительный сброс NodeDB (--reset-nodedb) для удаления всех нод")
+        else:
+            reset_node_db = bool(remove_from_device and _should_reset_nodedb(node_ids, device_ids, my_id))
         effective_node_ids = list(node_ids)
         local_node_kept = False
 
