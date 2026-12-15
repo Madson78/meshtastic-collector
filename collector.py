@@ -761,6 +761,23 @@ def validate_node_name(name: str, max_length: int = 4, is_short: bool = True) ->
     return name if name else None
 
 
+def is_default_node_name(node_id: str, long_name: str) -> bool:
+    """Имя-заглушка (не задано пользователем): !id или Meshtastic <последние 4 hex>."""
+    if not long_name:
+        return True
+    name = str(long_name).strip()
+    if not name:
+        return True
+    if node_id and name == node_id:
+        return True
+    if not node_id:
+        return False
+    suffix = node_id[-4:].lower() if len(node_id) >= 4 else node_id.lower()
+    if name.lower() == f"meshtastic {suffix}":
+        return True
+    return False
+
+
 def init_db():
     global db
 
@@ -1356,11 +1373,28 @@ def upsert_node(node_id, user_data, last_heard=None):
             if interface_short:
                 short_name = validate_node_name(interface_short, max_length=4, is_short=True) or default_short
 
+        # Не затирать уже известное реальное имя дефолтной заглушкой
+        # ("Meshtastic xxxx" / "!id"), которая приходит из NodeDB до NodeInfo.
+        incoming_is_default = is_default_node_name(node_id, long_name)
+        existing_is_real = bool(existing_long) and not is_default_node_name(node_id, existing_long) and existing_long != node_id
+        if incoming_is_default and existing_is_real:
+            long_name = existing_long
+            if existing_short:
+                short_name = existing_short
+            incoming_is_default = False
+
         # For a brand-new node temp_name must reflect whether we actually have a
         # real name. It used to default to 1, so nodes first seen via
         # onConnection stayed marked temporary even with a real name.
-        is_temp_name = prev_temp_name if prev_temp_name is not None else (1 if long_name == node_id else 0)
+        # Дефолтное имя вида "Meshtastic xxxx" тоже считаем временным/не заданным.
+        if prev_temp_name is not None:
+            # Если в БД уже лежит дефолтное имя, держим temp_name=1, чтобы
+            # однократный автозапрос NodeInfo мог сработать.
+            is_temp_name = 1 if incoming_is_default and (prev_temp_name == 1 or is_default_node_name(node_id, existing_long)) else prev_temp_name
+        else:
+            is_temp_name = 1 if incoming_is_default else 0
 
+        desired_temp_name = 1 if is_default_node_name(node_id, long_name) else 0
         cur.execute("""
             INSERT INTO nodes (
                 node_id, long_name, short_name, hw_model, role, 
@@ -1378,24 +1412,22 @@ def upsert_node(node_id, user_data, last_heard=None):
                     ELSE nodes.last_seen
                 END,
                 last_heard = MAX(COALESCE(nodes.last_heard, 0), COALESCE(?, 0)),
-                temp_name = CASE 
-                    WHEN nodes.temp_name = 1 AND excluded.long_name != node_id THEN 0 
-                    ELSE nodes.temp_name 
-                END
+                temp_name = ?
         """, (
             node_id, long_name, short_name, hw_model, role, firmware_version,
-            first_seen, heard_iso or now(), heard_ts, is_temp_name,
+            first_seen, heard_iso or now(), heard_ts, desired_temp_name,
             update_seen, update_seen, update_seen, heard_ts,
+            desired_temp_name,
         ))
         
         # Определяем, является ли это реальным изменением имени
-        is_real_change = (old_long_name and 
-                         old_long_name != node_id and 
-                         long_name != old_long_name and 
-                         long_name != node_id)
+        old_is_real = bool(old_long_name) and not is_default_node_name(node_id, old_long_name) and old_long_name != node_id
+        new_is_real = bool(long_name) and not is_default_node_name(node_id, long_name) and long_name != node_id
+        is_real_change = old_is_real and new_is_real and long_name != old_long_name
         
-        # Проверяем, было ли это первое получение реального имени
-        is_first_real_name = (is_temp_name == 1 and old_long_name and old_long_name == node_id and long_name != node_id)
+        # Первое получение реального имени (в т.ч. вместо дефолтного Meshtastic xxxx)
+        old_is_default = bool(old_long_name) and (old_long_name == node_id or is_default_node_name(node_id, old_long_name))
+        is_first_real_name = new_is_real and old_is_default
         
         if is_real_change:
             # Реальное изменение имени существующего узла - записываем в историю!
@@ -2406,15 +2438,19 @@ def onClientNotification(notification, interface=None):
 
 
 def _node_needs_name_sync(node_id, long_name, hw_model, temp_name, my_id):
-    """True, если у узла ещё нет нормального имени/модели (нужен NodeInfo)."""
+    """True, если у узла ещё нет нормального имени (нужен NodeInfo).
+
+    Автозапрос делаем только когда имени реально нет (temp_name/placeholder !id).
+    Дефолтное "Meshtastic xxxx" не триггерим повторно, чтобы не засорять эфир:
+    такое имя часто остаётся дефолтным и NodeInfo не даст лучшего результата.
+    """
     if not node_id or node_id == my_id:
         return False
     if temp_name:
         return True
     if not long_name or long_name == node_id:
         return True
-    model = str(hw_model or '').strip().upper()
-    return model in ('', 'UNSET', 'NONE', '0')
+    return False
 
 
 def onNodeUpdated(node=None, interface=None, topic=pub.AUTO_TOPIC, **kwargs):

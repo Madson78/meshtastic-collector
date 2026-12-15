@@ -97,3 +97,62 @@ class NodeNameSyncTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
+
+    def test_default_meshtastic_name_is_treated_as_temp(self):
+        my = '!5139b29b'
+        self.assertTrue(collector.is_default_node_name('!198b75bc', 'Meshtastic 75bc'))
+        # Дефолтное "Meshtastic xxxx" не считаем реальным именем, но и
+        # автозапрос по нему не спамим (устройство часто само не знает имени).
+        self.assertFalse(collector._node_needs_name_sync('!198b75bc', 'Meshtastic 75bc', '', 0, my))
+
+    def test_default_name_does_not_overwrite_real_name(self):
+        import sqlite3
+        conn = sqlite3.connect(':memory:')
+        conn.executescript("""
+            CREATE TABLE nodes (
+                node_id TEXT PRIMARY KEY, long_name TEXT, short_name TEXT,
+                hw_model TEXT, role TEXT, mac_addr TEXT,
+                first_seen TEXT, last_seen TEXT, last_heard INTEGER,
+                firmware_version TEXT, public_key TEXT,
+                latitude REAL, longitude REAL, altitude INTEGER,
+                battery_level INTEGER, voltage REAL,
+                channel_utilization REAL, air_util_tx REAL,
+                uptime_seconds INTEGER, temperature REAL,
+                humidity REAL, pressure REAL, snr REAL,
+                hops_away INTEGER, has_hops_away INTEGER,
+                temp_name INTEGER DEFAULT 0, favorite INTEGER DEFAULT 0,
+                ignored INTEGER DEFAULT 0
+            );
+            CREATE TABLE certificates (
+                node_id TEXT PRIMARY KEY, valid INTEGER, status TEXT,
+                public_key TEXT, first_seen TEXT, last_seen TEXT, key_changed INTEGER
+            );
+            CREATE TABLE node_name_changes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, node_id TEXT,
+                old_name TEXT, new_name TEXT, change_time TEXT
+            );
+        """)
+        conn.execute(
+            "INSERT INTO nodes (node_id, long_name, short_name, hw_model, temp_name, first_seen, last_seen) "
+            "VALUES ('!699b8128', 'Волконка-Дольмен', 'VLK', 'HELTEC_V4', 0, '2026-12-14T20:00:00', '2026-12-14T20:00:00')"
+        )
+        conn.commit()
+        old_db = collector.db
+        old_ws = collector.ws_module
+        collector.db = conn
+        collector.ws_module = None
+        try:
+            collector.upsert_node('!699b8128', {
+                'longName': 'Meshtastic 8128', 'shortName': '8128',
+                'hwModel': 'HELTEC_V4', 'role': 'CLIENT',
+            })
+            row = conn.execute(
+                "SELECT long_name, short_name, temp_name FROM nodes WHERE node_id='!699b8128'"
+            ).fetchone()
+            self.assertEqual(row, ('Волконка-Дольмен', 'VLK', 0))
+            changes = conn.execute("SELECT COUNT(*) FROM node_name_changes").fetchone()[0]
+            self.assertEqual(changes, 0)
+        finally:
+            collector.db = old_db
+            collector.ws_module = old_ws
+            conn.close()
