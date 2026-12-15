@@ -351,25 +351,41 @@ def wait_for_interface(timeout: float = INTERFACE_WAIT_TIMEOUT) -> bool:
 
 
 def wait_for_interface_reconnect(timeout: float = 120,
-                                previous_interface: Any = None) -> bool:
+                                 previous_interface: Any = None,
+                                 min_offline_sec: float = 0.0,
+                                 reset_started_at: float | None = None) -> bool:
     """
     Ждёт реальной перезагрузки устройства: сначала спад connection, затем новый
     интерфейс. Обычный wait_for_interface() возвращает True сразу, если старое
     TCP-соединение ещё считается живым, и поэтому даёт ложное «переподключилось».
+
+    min_offline_sec задаёт минимальное время, которое интерфейс должен пробыть
+    offline после сброса NodeDB. Это защищает от ложного «переподключения» на
+    быстром внутреннем reconnect TCP-библиотеки до реальной перезагрузки ноды.
     """
     deadline = time.time() + timeout
-    saw_offline = previous_interface is None
+    offline_since = None
+    if reset_started_at is not None:
+        offline_since = reset_started_at
+    elif previous_interface is None or not is_interface_online():
+        offline_since = time.time()
+
     while time.time() < deadline:
         with interface_lock:
             current = iface_ref[0] if iface_ref else None
         online = is_interface_online()
         if current is None or not online:
-            saw_offline = True
-        elif saw_offline or (previous_interface is not None and current is not previous_interface):
-            return True
+            if offline_since is None:
+                offline_since = time.time()
+        else:
+            if offline_since is not None:
+                if time.time() - offline_since >= min_offline_sec:
+                    return True
+            elif current is not previous_interface:
+                # На всякий случай: новый интерфейс без observable offline.
+                return True
         time.sleep(0.1)
     return False
-
 
 def refresh_admin_session(force=False):
     """Запрашивает свежий admin-сеансовый ключ перед массовым удалением."""

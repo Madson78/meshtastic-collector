@@ -65,5 +65,19 @@ class ReconnectTests(unittest.TestCase):
         self.assertIs(self.holder[0], old)
 
 
+    def test_min_offline_delay_is_respected(self):
+        old = self.holder[0]
+
+        def quick_blip():
+            self.online[0] = False
+            time.sleep(0.1)
+            self.online[0] = True
+
+        threading.Thread(target=quick_blip, daemon=True).start()
+        # 0.1с offline при требовании 0.5с не должно считаться перезагрузкой
+        self.assertFalse(node_utils.wait_for_interface_reconnect(
+            0.5, old, min_offline_sec=0.5
+        ))
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

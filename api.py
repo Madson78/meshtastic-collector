@@ -548,6 +548,7 @@ def _start_node_db_reset(task_id: str, node_ids: List[str]):
                 old_iface = iface_ref[0] if iface_ref else None
         except Exception:
             pass
+        reset_started_at = time.time()
         result = node_utils.reset_nodedb(force_cli=True)
         success = bool(result.get('success'))
         error_text = str(result.get('error', '')).lower()
@@ -561,8 +562,14 @@ def _start_node_db_reset(task_id: str, node_ids: List[str]):
 
         if success or timeout_unknown:
             print("[API] ⏳ Ожидание перезагрузки и переподключения устройства...")
-            time.sleep(2)
-            reconnected = node_utils.wait_for_interface_reconnect(120, old_iface)
+            # Даём ноде время реально уйти в reboot: CLI может вернуться раньше,
+            # чем TCP-сессия.collectora увидит offline. Иначе внутренний reconnect
+            # TCPInterface даёт ложное «уже переподключилось».
+            reboot_grace = 10
+            time.sleep(reboot_grace)
+            reconnected = node_utils.wait_for_interface_reconnect(
+                120, old_iface, min_offline_sec=5, reset_started_at=reset_started_at
+            )
             if reconnected:
                 print("[API] ✅ Устройство переподключилось после сброса NodeDB")
             else:
