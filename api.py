@@ -549,6 +549,10 @@ def _start_node_db_reset(task_id: str, node_ids: List[str]):
         except Exception:
             pass
         reset_started_at = time.time()
+        # Подавляем ранние connection.established от внутреннего TCP-reconnect,
+        # пока нода реально не перезагрузилась (иначе лог «Подключено | узлов: 1»
+        # появляется до завершения ожидания ребута).
+        node_utils.begin_nodedb_reset_wait()
         result = node_utils.reset_nodedb(force_cli=True)
         success = bool(result.get('success'))
         error_text = str(result.get('error', '')).lower()
@@ -570,6 +574,25 @@ def _start_node_db_reset(task_id: str, node_ids: List[str]):
             reconnected = node_utils.wait_for_interface_reconnect(
                 120, old_iface, min_offline_sec=5, reset_started_at=reset_started_at
             )
+            # Снимаем подавление только после подтверждённого recharge:
+            # ранние connection.established от внутреннего TCP-reconnect
+            # должны оставаться отложенными до реальной перезагрузки ноды.
+            deferred = node_utils.end_nodedb_reset_wait()
+            if reconnected and deferred is not None:
+                try:
+                    main_module = sys.modules.get('__main__')
+                    handler = getattr(main_module, 'onConnection', None) if main_module else None
+                    if handler is None:
+                        for name, module in sys.modules.items():
+                            if name.startswith('collector') and hasattr(module, 'onConnection'):
+                                handler = module.onConnection
+                                break
+                    if handler:
+                        handler(deferred)
+                    else:
+                        print("[API] ⚠️ Не найден onConnection для отложенного события")
+                except Exception as e:
+                    print(f"[API] ⚠️ Ошибка обработки отложенного подключения: {e}")
             if reconnected:
                 print("[API] ✅ Устройство переподключилось после сброса NodeDB")
             else:
@@ -599,6 +622,8 @@ def _start_node_db_reset(task_id: str, node_ids: List[str]):
                       {'success': False, 'error': result.get('error', 'reset failed')})
             for node_id in node_ids
         }
+
+        node_utils.end_nodedb_reset_wait()
 
         with _device_removal_lock:
             task = _device_removal_tasks.get(task_id)

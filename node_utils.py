@@ -30,6 +30,45 @@ CONFIG = {
     'usb_port': None
 }
 
+# Schmidt: во время ожидания ребута после сброса NodeDB подавляем ранние
+# connection.established от внутреннего TCP-реконнекта, чтобы не писать
+# «Подключено | узлов: 1» до реальной перезагрузки устройства.
+_nodedb_reset_wait_active = False
+_nodedb_reset_wait_lock = threading.Lock()
+_deferred_connection = None
+
+
+def begin_nodedb_reset_wait() -> None:
+    global _nodedb_reset_wait_active, _deferred_connection
+    with _nodedb_reset_wait_lock:
+        _nodedb_reset_wait_active = True
+        _deferred_connection = None
+
+
+def is_nodedb_reset_wait_active() -> bool:
+    with _nodedb_reset_wait_lock:
+        return _nodedb_reset_wait_active
+
+
+def defer_connection_during_nodedb_reset(interface) -> bool:
+    """True = событие connection.established отложено до конца ожидания ребута."""
+    global _deferred_connection
+    with _nodedb_reset_wait_lock:
+        if not _nodedb_reset_wait_active:
+            return False
+        _deferred_connection = interface
+        return True
+
+
+def end_nodedb_reset_wait() -> object:
+    """Снимает подавление и возвращает отложенное событие подключения, если было."""
+    global _nodedb_reset_wait_active, _deferred_connection
+    with _nodedb_reset_wait_lock:
+        _nodedb_reset_wait_active = False
+        deferred = _deferred_connection
+        _deferred_connection = None
+        return deferred
+
 # Узлы, для которых автоматический запрос NodeInfo уже отправлялся
 # (однократно на появление узла, чтобы не засорять эфир).
 _name_auto_requested = set()
@@ -360,16 +399,16 @@ def wait_for_interface_reconnect(timeout: float = 120,
     TCP-соединение ещё считается живым, и поэтому даёт ложное «переподключилось».
 
     min_offline_sec задаёт минимальное время, которое интерфейс должен пробыть
-    offline после сброса NodeDB. Это защищает от ложного «переподключения» на
-    быстром внутреннем reconnect TCP-библиотеки до реальной перезагрузки ноды.
+    offline после сброса NodeDB. Важно: offline должен быть НАБЛЮДЁН, а не
+    просто «прошло время с начала сброса» — иначе внутренний TCP-reconnect
+    до реальной перезагрузки даёт ложное «переподключилось».
+    reset_started_at оставлен для совместимости вызовов и в логике не участвует.
     """
     deadline = time.time() + timeout
-    offline_since = None
-    if reset_started_at is not None:
-        offline_since = reset_started_at
-    elif previous_interface is None or not is_interface_online():
-        offline_since = time.time()
+    if previous_interface is None:
+        return wait_for_interface(timeout)
 
+    offline_since = None
     while time.time() < deadline:
         with interface_lock:
             current = iface_ref[0] if iface_ref else None
@@ -377,12 +416,10 @@ def wait_for_interface_reconnect(timeout: float = 120,
         if current is None or not online:
             if offline_since is None:
                 offline_since = time.time()
-        else:
-            if offline_since is not None:
-                if time.time() - offline_since >= min_offline_sec:
-                    return True
-            elif current is not previous_interface:
-                # На всякий случай: новый интерфейс без observable offline.
+        elif offline_since is not None:
+            # Разрешаем переподключение только после реально наблюдаемого
+            # offline-периода заданной длительности.
+            if time.time() - offline_since >= min_offline_sec:
                 return True
         time.sleep(0.1)
     return False

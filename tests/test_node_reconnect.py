@@ -78,6 +78,14 @@ class ReconnectTests(unittest.TestCase):
         self.assertFalse(node_utils.wait_for_interface_reconnect(
             0.5, old, min_offline_sec=0.5
         ))
+    def test_online_without_observed_offline_is_not_reconnect(self):
+        # reset_started_at в прошлом, но интерфейс всё время online —
+        # внутренний TCP-reconnect ещё не значит реальную перезагрузку ноды.
+        old = self.holder[0]
+        self.online[0] = True
+        self.assertFalse(node_utils.wait_for_interface_reconnect(
+            0.5, old, min_offline_sec=0.1, reset_started_at=time.time() - 10
+        ))
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

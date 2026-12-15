@@ -1870,6 +1870,12 @@ def onReceive(packet, interface):
 
 
 def onConnection(interface, topic=pub.AUTO_TOPIC):
+    # После --reset-nodedb библиотека может быстро переподключить TCP и
+    # прислать connection.established до реальной перезагрузки ноды.
+    # Такое событие откладываем, чтобы не загружать каналы/не писать
+    # «Подключено» раньше времени.
+    if node_utils.defer_connection_during_nodedb_reset(interface):
+        return
     with interface_lock:
         # Событие от старого (уже закрытого) интерфейса не должно перетирать
         # состояние актуального подключения.
