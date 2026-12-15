@@ -1375,24 +1375,11 @@ def upsert_node(node_id, user_data, last_heard=None):
 
         # Не затирать уже известное реальное имя дефолтной заглушкой
         # ("Meshtastic xxxx" / "!id"), которая приходит из NodeDB до NodeInfo.
-        incoming_is_default = is_default_node_name(node_id, long_name)
         existing_is_real = bool(existing_long) and not is_default_node_name(node_id, existing_long) and existing_long != node_id
-        if incoming_is_default and existing_is_real:
+        if is_default_node_name(node_id, long_name) and existing_is_real:
             long_name = existing_long
             if existing_short:
                 short_name = existing_short
-            incoming_is_default = False
-
-        # For a brand-new node temp_name must reflect whether we actually have a
-        # real name. It used to default to 1, so nodes first seen via
-        # onConnection stayed marked temporary even with a real name.
-        # Дефолтное имя вида "Meshtastic xxxx" тоже считаем временным/не заданным.
-        if prev_temp_name is not None:
-            # Если в БД уже лежит дефолтное имя, держим temp_name=1, чтобы
-            # однократный автозапрос NodeInfo мог сработать.
-            is_temp_name = 1 if incoming_is_default and (prev_temp_name == 1 or is_default_node_name(node_id, existing_long)) else prev_temp_name
-        else:
-            is_temp_name = 1 if incoming_is_default else 0
 
         desired_temp_name = 1 if is_default_node_name(node_id, long_name) else 0
         cur.execute("""
@@ -2440,15 +2427,16 @@ def onClientNotification(notification, interface=None):
 def _node_needs_name_sync(node_id, long_name, hw_model, temp_name, my_id):
     """True, если у узла ещё нет нормального имени (нужен NodeInfo).
 
-    Автозапрос делаем только когда имени реально нет (temp_name/placeholder !id).
-    Дефолтное "Meshtastic xxxx" не триггерим повторно, чтобы не засорять эфир:
-    такое имя часто остаётся дефолтным и NodeInfo не даст лучшего результата.
+    Автозапрос делается ОДИН раз (защита от повтора — в node_utils marker).
+    Дефолтное "Meshtastic xxxx" / "!id" считаем отсутствием реального имени.
     """
     if not node_id or node_id == my_id:
         return False
     if temp_name:
         return True
     if not long_name or long_name == node_id:
+        return True
+    if is_default_node_name(node_id, long_name):
         return True
     return False
 

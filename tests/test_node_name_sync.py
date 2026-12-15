@@ -94,16 +94,12 @@ class NodeNameSyncTests(unittest.TestCase):
             collector.ws_module = old_ws
             conn.close()
 
-
-if __name__ == '__main__':
-    unittest.main(verbosity=2)
-
     def test_default_meshtastic_name_is_treated_as_temp(self):
         my = '!5139b29b'
         self.assertTrue(collector.is_default_node_name('!198b75bc', 'Meshtastic 75bc'))
-        # Дефолтное "Meshtastic xxxx" не считаем реальным именем, но и
-        # автозапрос по нему не спамим (устройство часто само не знает имени).
-        self.assertFalse(collector._node_needs_name_sync('!198b75bc', 'Meshtastic 75bc', '', 0, my))
+        # Дефолтное "Meshtastic xxxx" — не реальное имя: допустим один автозапрос
+        # (повтор блокируется marker-ом в node_utils), но не считаем это реальным именем.
+        self.assertTrue(collector._node_needs_name_sync('!198b75bc', 'Meshtastic 75bc', '', 0, my))
 
     def test_default_name_does_not_overwrite_real_name(self):
         import sqlite3
@@ -156,3 +152,6 @@ if __name__ == '__main__':
             collector.db = old_db
             collector.ws_module = old_ws
             conn.close()
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)
