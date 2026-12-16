@@ -14,6 +14,7 @@ function showTab(name, event) {
             'traceroute': 'Traceroute',
             'packets': 'Пакеты',
             'channels': 'Каналы',
+            'discovery': 'Сканирование MESH',
             'stats': 'Статистика',
             'map': 'Карта',
             'bot': 'БОТ',
@@ -73,6 +74,11 @@ function showTab(name, event) {
     if (name === 'channels') {
         if (typeof window.loadChannels === 'function') {
             window.loadChannels();
+        }
+    }
+    if (name === 'discovery') {
+        if (typeof window.onDiscoveryTabShown === 'function') {
+            window.onDiscoveryTabShown();
         }
     }
     if (name === 'stats') {

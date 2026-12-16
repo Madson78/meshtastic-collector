@@ -28,6 +28,9 @@ function updatePrivateChatsList() {
     };
 
     const sortedNodes = [...allNodes].sort((a, b) => {
+        const aFav = !!a.favorite;
+        const bFav = !!b.favorite;
+        if (aFav !== bFav) return aFav ? -1 : 1;
         const aUnread = unreadFor(a) > 0;
         const bUnread = unreadFor(b) > 0;
         if (aUnread !== bUnread) return aUnread ? -1 : 1;
@@ -88,9 +91,20 @@ function updatePrivateChatsList() {
                     roleSpan.className = `node-role ${roleClass}`;
                     roleSpan.textContent = role;
                 }
-                let textNode = nameSpan.childNodes[0];
-                if (textNode && textNode.nodeType === Node.TEXT_NODE) {
-                    textNode.textContent = displayName + ' ';
+                const fav = nameSpan.querySelector('.favorite-mark');
+                if (n.favorite) {
+                    if (!fav) {
+                        const mark = document.createElement('span');
+                        mark.className = 'favorite-mark';
+                        mark.textContent = '⭐ ';
+                        nameSpan.insertBefore(mark, nameSpan.firstChild);
+                    }
+                } else if (fav) {
+                    fav.remove();
+                }
+                let textNode = Array.from(nameSpan.childNodes).find(node => node.nodeType === Node.TEXT_NODE && node.textContent.trim());
+                if (textNode) {
+                    textNode.textContent = (n.favorite ? '' : '') + displayName + ' ';
                 }
             }
             
@@ -149,7 +163,7 @@ function updatePrivateChatsList() {
                 <div class="node-dot ${online ? 'online' : 'offline'}"></div>
                 <div class="node-info">
                     <div class="node-name">
-                        ${escapeHtml(displayName)}
+                        ${n.favorite ? '<span class="favorite-mark">⭐ </span>' : ''}${escapeHtml(displayName)}
                         <span class="node-role ${roleClass}">${role}</span>
                     </div>
                     <div class="node-id">${n.id}</div>

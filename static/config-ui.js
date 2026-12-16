@@ -43,6 +43,7 @@ async function loadMyConfig() {
                 <div class="display-mirror-body">
                     <div class="display-mirror-toolbar">
                         <button class="btn-primary" id="display-mirror-toggle" onclick="toggleDisplayMirror()">📺 Показать экран</button>
+                        <button class="btn-secondary" id="display-mirror-next-screen" onclick="displayNextScreen()" disabled title="Доступно только при включённом зеркале">⏭ След. экран</button>
                         <button class="btn-secondary" onclick="refreshDisplayFrame()">🔄 Обновить</button>
                         <span class="display-mirror-status" id="display-mirror-status">Проверка…</span>
                     </div>

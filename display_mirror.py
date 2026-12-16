@@ -140,6 +140,31 @@ def request_frame(iface: Any = None, force: bool = True) -> bool:
     return ok
 
 
+def send_input_event(event_code: int = 20, kb_char: int = 0, touch_x: int = 0, touch_y: int = 0, iface: Any = None) -> bool:
+    """Отправить InputEvent на устройство (эмуляция кнопки/экрана).
+
+    Используется для переключения экранов ноды из UI зеркала.
+    По умолчанию event_code=20 (RIGHT) — короткое действие переключения экрана;
+    SELECT(10) на некоторых устройствах трактуется как долгое нажатие/меню.
+    """
+    if admin_pb2 is None:
+        return False
+    try:
+        event_code = int(event_code)
+    except Exception:
+        event_code = 10
+    message = admin_pb2.AdminMessage()
+    inp = message.send_input_event
+    inp.event_code = event_code
+    if kb_char:
+        inp.kb_char = int(kb_char)
+    if touch_x:
+        inp.touch_x = int(touch_x)
+    if touch_y:
+        inp.touch_y = int(touch_y)
+    return _send_admin(message, iface)
+
+
 def _send_mirror(enabled: bool, iface: Any = None) -> bool:
     if admin_pb2 is None:
         return False

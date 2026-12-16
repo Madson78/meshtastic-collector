@@ -484,6 +484,26 @@ async def start_websocket_server():
         ws_ready.clear()
 
 
+def notify_discovery_update(discovery_data: dict):
+    """Уведомляет о статусе/прогрессе сканирования MESH."""
+    if not ws_running or not ws_loop or ws_loop.is_closed():
+        return
+
+    try:
+        _schedule(
+            broadcast_to_ws({
+                'type': 'discovery_update',
+                'data': discovery_data
+            }),
+            ws_loop
+        )
+    except RuntimeError as e:
+        if "Event loop is closed" not in str(e):
+            logger.error(f"WebSocket notify error: {e}")
+    except Exception as e:
+        logger.error(f"WebSocket notify error: {e}")
+
+
 def notify_display_frame(frame_data: dict):
     """Уведомляет о новом кадре зеркала экрана ноды."""
     if not ws_running or not ws_loop or ws_loop.is_closed():

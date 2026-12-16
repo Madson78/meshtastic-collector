@@ -456,6 +456,13 @@ function handleWebSocketMessage(data) {
                 handleDisplayFrame(data.data);
             }
             break;
+
+        case 'discovery_update':
+            updateStatus(true);
+            if (typeof handleDiscoveryUpdate === 'function') {
+                handleDiscoveryUpdate(data.data);
+            }
+            break;
         case 'pong':
             updateStatus(true);
             break;

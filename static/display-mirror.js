@@ -39,16 +39,31 @@ function setDisplayMirrorStatus(text, color) {
 
 function updateDisplayMirrorButton() {
     const btn = displayMirrorEl('display-mirror-toggle');
-    if (!btn) return;
-    if (displayMirrorState.mirroring) {
-        btn.textContent = '⏹ Остановить зеркало';
-        btn.classList.remove('btn-primary');
-        btn.classList.add('btn-secondary');
-    } else {
-        btn.textContent = '📺 Показать экран';
-        btn.classList.remove('btn-secondary');
-        btn.classList.add('btn-primary');
+    if (btn) {
+        if (displayMirrorState.mirroring) {
+            btn.textContent = '⏹ Остановить зеркало';
+            btn.classList.remove('btn-primary');
+            btn.classList.add('btn-secondary');
+        } else {
+            btn.textContent = '📺 Показать экран';
+            btn.classList.remove('btn-secondary');
+            btn.classList.add('btn-primary');
+        }
     }
+    const nextBtn = displayMirrorEl('display-mirror-next-screen');
+    if (nextBtn) {
+        nextBtn.disabled = !displayMirrorState.mirroring;
+        nextBtn.title = displayMirrorState.mirroring
+            ? 'Переключить экран на устройстве'
+            : 'Доступно только при включённом зеркале';
+    }
+}
+
+function clearDisplayMirrorCanvas() {
+    const canvas = displayMirrorEl('display-mirror-canvas');
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
 }
 
 function showDisplayMirrorCanvas(show) {
@@ -181,7 +196,7 @@ function handleDisplayFrame(payload) {
 async function loadDisplayMirrorState() {
     if (!displayMirrorEl('display-mirror-canvas')) return;
     try {
-        const response = await fetch('/api/display/state');
+        const response = await fetch('/api/display/state', { cache: 'no-store' });
         const data = await readDisplayJson(response);
         if (!data || data.ok === false) {
             setDisplayMirrorStatus(data && data.error ? `❌ ${data.error}` : '❌ Недоступно', '#f87171');
@@ -193,6 +208,11 @@ async function loadDisplayMirrorState() {
         if (data.frame) {
             renderDisplayFrame(data.frame);
         } else {
+            // После перезапуска коллектора старый кадр в браузере больше не актуален.
+            displayMirrorState.pixels = null;
+            displayMirrorState.data = null;
+            displayMirrorState.updated = '';
+            displayMirrorState.rect = null;
             showDisplayMirrorCanvas(false);
             setDisplayMirrorStatus(
                 displayMirrorState.mirroring ? '⏳ Ожидание кадра…' : 'Зеркало выключено',
@@ -212,6 +232,7 @@ async function refreshDisplayFrame() {
         const response = await fetch('/api/display/request', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
+            cache: 'no-store',
             body: '{}'
         });
         const data = await readDisplayJson(response);
@@ -222,6 +243,9 @@ async function refreshDisplayFrame() {
         setTimeout(() => {
             if (typeof loadDisplayMirrorState === 'function') loadDisplayMirrorState();
         }, 1200);
+        setTimeout(() => {
+            if (typeof loadDisplayMirrorState === 'function') loadDisplayMirrorState();
+        }, 3500);
     } catch (e) {
         console.error('Display mirror request error:', e);
         setDisplayMirrorStatus(`❌ ${e.message}`, '#f87171');
@@ -261,6 +285,43 @@ async function toggleDisplayMirror() {
         if (typeof showToast === 'function') showToast(`Зеркало экрана: ${e.message}`, 'error');
     } finally {
         btn.disabled = false;
+        updateDisplayMirrorButton();
+    }
+}
+
+async function displayNextScreen() {
+    const btn = displayMirrorEl('display-mirror-next-screen');
+    if (!btn) return;
+    if (!displayMirrorState.mirroring) {
+        setDisplayMirrorStatus('Сначала включите «Показать экран»', '#fbbf24');
+        return;
+    }
+    btn.disabled = true;
+    setDisplayMirrorStatus('⏳ Переключение экрана…', '#fbbf24');
+    try {
+        const response = await fetch('/api/display/input', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            cache: 'no-store',
+            body: JSON.stringify({ event_code: 20 })
+        });
+        const data = await readDisplayJson(response);
+        if (!response.ok || !data.ok) {
+            throw new Error(data.error || `HTTP ${response.status}`);
+        }
+        setDisplayMirrorStatus('⏳ Экран переключается…', '#fbbf24');
+        setTimeout(() => {
+            if (typeof loadDisplayMirrorState === 'function') loadDisplayMirrorState();
+        }, 1200);
+        setTimeout(() => {
+            if (typeof loadDisplayMirrorState === 'function') loadDisplayMirrorState();
+        }, 3000);
+    } catch (e) {
+        console.error('Display next screen error:', e);
+        setDisplayMirrorStatus(`❌ ${e.message}`, '#f87171');
+        if (typeof showToast === 'function') showToast(`Переключение экрана: ${e.message}`, 'error');
+    } finally {
+        btn.disabled = !displayMirrorState.mirroring;
     }
 }
 
@@ -268,4 +329,5 @@ window.displayMirrorState = displayMirrorState;
 window.loadDisplayMirrorState = loadDisplayMirrorState;
 window.refreshDisplayFrame = refreshDisplayFrame;
 window.toggleDisplayMirror = toggleDisplayMirror;
+window.displayNextScreen = displayNextScreen;
 window.handleDisplayFrame = handleDisplayFrame;

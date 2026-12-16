@@ -298,6 +298,37 @@ def save_ack_to_db(packet_id: int, node_id: str, channel_id: str,
         return False
 
 
+def _safe_json_for_log(value, max_len=1200):
+    try:
+        text = json.dumps(value, ensure_ascii=False, default=str)
+    except Exception:
+        text = str(value)
+    if len(text) > max_len:
+        return text[:max_len] + '…'
+    return text
+
+
+def _format_node_ref(raw, numeric=None):
+    if raw is None or raw == '':
+        if numeric is None:
+            return None
+        try:
+            return f"!{int(numeric):08x}"
+        except Exception:
+            return str(numeric)
+    if isinstance(raw, str):
+        if raw.startswith('!'):
+            return raw
+        try:
+            return f"!{int(raw, 16):08x}"
+        except Exception:
+            return raw
+    try:
+        return f"!{int(raw):08x}"
+    except Exception:
+        return str(raw)
+
+
 def on_ack_nak(packet: Dict[str, Any]) -> None:
     """
     Обработчик ACK/NAK ответов от узлов.
@@ -314,8 +345,19 @@ def on_ack_nak(packet: Dict[str, Any]) -> None:
         # Атомно забираем запись: таймаут не должен обработать её параллельно
         ack_data = unregister_pending_ack(request_id)
         if not ack_data:
-            if debug_packets:
-                debug_print(f"⚠️ Неизвестный requestId: {request_id}")
+            print(
+                "[ACK2.8] "
+                + _safe_json_for_log({
+                    'event': 'unknown_request_id',
+                    'request_id': request_id,
+                    'error_reason': routing.get('errorReason'),
+                    'from': _format_node_ref(packet.get('fromId') or packet.get('from'), packet.get('from')),
+                    'to': _format_node_ref(packet.get('toId') or packet.get('to'), packet.get('to')),
+                    'routing': routing,
+                    'decoded_portnum': decoded.get('portnum'),
+                    'packet_channel': packet.get('channel'),
+                })
+            )
             return
         
         # Определяем статус
@@ -352,6 +394,30 @@ def on_ack_nak(packet: Dict[str, Any]) -> None:
             status_text = f'❌ NAK: {error_reason}'
             with _stats_lock:
                 _ack_stats['naks_received'] += 1
+
+        # Диагностика 2.8: логируем факты без изменения поведения.
+        print(
+            "[ACK2.8] "
+            + _safe_json_for_log({
+                'request_id': request_id,
+                'status': status,
+                'error_reason': error_reason,
+                'from': _format_node_ref(packet.get('fromId') or packet.get('from'), packet.get('from')),
+                'to': _format_node_ref(packet.get('toId') or packet.get('to'), packet.get('to')),
+                'packet_id': ack_data.get('packet_id'),
+                'message_id': ack_data.get('message_id'),
+                'pending_dest': ack_data.get('dest'),
+                'pending_channel': ack_data.get('channel_id'),
+                'pending_sent_at': ack_data.get('sent_at'),
+                'routing': routing,
+                'decoded_portnum': decoded.get('portnum'),
+                'packet_channel': packet.get('channel'),
+                'rx_snr': packet.get('rxSnr'),
+                'rx_rssi': packet.get('rxRssi'),
+                'hop_limit': packet.get('hopLimit'),
+                'hop_start': packet.get('hopStart'),
+            })
+        )
         
         # Обновляем статус в таблице messages
         update_message_status_in_db(
@@ -393,7 +459,9 @@ def on_ack_nak(packet: Dict[str, Any]) -> None:
                     'dest': ack_data.get('dest'),
                     'channel_id': ack_data.get('channel_id'),
                     'acked_at': now(),
-                    'request_id': request_id
+                    'request_id': request_id,
+                    'from': _format_node_ref(packet.get('fromId') or packet.get('from'), packet.get('from')),
+                    'to': _format_node_ref(packet.get('toId') or packet.get('to'), packet.get('to')),
                 })
             except Exception as e:
                 debug_print(f"WebSocket notify error: {e}")

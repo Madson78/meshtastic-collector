@@ -47,6 +47,9 @@ async function init() {
     if (typeof window.loadChannels === 'function') {
         await window.loadChannels();
     }
+    if (typeof window.initDiscovery === 'function') {
+        window.initDiscovery();
+    }
     
     if (typeof window.connectWebSocket === 'function') {
         window.connectWebSocket();

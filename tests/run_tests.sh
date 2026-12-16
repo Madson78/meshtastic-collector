@@ -38,6 +38,8 @@ echo "== Тесты WebSocket =="
 "$PY" tests/test_websocket.py
 echo "== Тесты зеркала экрана =="
 "$PY" tests/test_display_mirror.py
+echo "== Тесты сканирования MESH =="
+"$PY" tests/test_discovery.py
 echo "== Тесты игнорирования служебных узлов =="
 "$PY" tests/test_service_node_ignore.py
 echo "== Тесты LoRaConfig =="
@@ -76,6 +78,8 @@ if command -v node >/dev/null 2>&1; then
     node tests/test_chat_scroll.js
     node tests/test_delete_all_dialog.js
     node tests/test_display_mirror_frontend.js
+    node tests/test_discovery_frontend.js
+    node tests/test_discovery_map_frontend.js
     node tests/smoke_frontend.js
 else
     echo "node не найден — пропущено"

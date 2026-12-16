@@ -182,4 +182,22 @@ sandbox.renderPacketsTable([{
 }]);
 assert.ok(packetsTbody.innerHTML.includes('XEdDSA'), 'packets table misses signature badge');
 assert.ok(packetsTbody.innerHTML.includes('📋'), 'packets table misses details button');
+assert.ok(html.includes('/static/discovery.js'), 'page does not load discovery script');
+assert.ok(html.includes('panel-discovery'), 'page misses discovery panel');
+assert.ok(html.includes('Сканирование MESH'), 'page misses discovery tab');
+assert.strictEqual(typeof sandbox.initDiscovery, 'function', 'initDiscovery missing');
+assert.strictEqual(typeof sandbox.startDiscoveryScan, 'function', 'startDiscoveryScan missing');
+assert.strictEqual(typeof sandbox.stopDiscoveryScan, 'function', 'stopDiscoveryScan missing');
+assert.strictEqual(typeof sandbox.handleDiscoveryUpdate, 'function', 'handleDiscoveryUpdate missing');
+assert.strictEqual(typeof sandbox.exportDiscoveryReport, 'function', 'exportDiscoveryReport missing');
+assert.strictEqual(typeof sandbox.exportDiscoverySession, 'function', 'exportDiscoverySession missing');
+assert.ok(html.includes('<th>Экспорт</th>'), 'results table misses export column');
+assert.ok(!html.includes("exportDiscoveryReport('csv')") && !html.includes("exportDiscoveryReport('txt')"),
+  'global export buttons should be moved to report rows');
+assert.ok(html.includes('/static/discovery-map.js'), 'page does not load discovery map script');
+assert.ok(html.includes('discovery-map-canvas'), 'page misses discovery map canvas');
+assert.strictEqual(typeof sandbox.setDiscoveryMapData, 'function', 'setDiscoveryMapData missing');
+assert.strictEqual(typeof sandbox.renderDiscoveryMap, 'function', 'renderDiscoveryMap missing');
+assert.strictEqual(typeof sandbox.scanDiscoveryBeacon, 'function', 'scanDiscoveryBeacon missing');
+assert.ok(wsClientSource.includes('discovery_update'), 'websocket client misses discovery_update handler');
 console.log(`FRONTEND OK: загружено ${scripts.length} скриптов, функции на месте`);

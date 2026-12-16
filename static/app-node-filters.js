@@ -112,6 +112,7 @@ async function toggleNodeFlag(nodeId, flag, event) {
     const previous = !!node[flag];
     node[flag] = !previous;
     if (typeof updateNodesTable === 'function') updateNodesTable();
+    if (typeof updatePrivateChatsList === 'function') updatePrivateChatsList();
 
     try {
         const response = await fetch('/api/nodes/flag', {
@@ -121,10 +122,12 @@ async function toggleNodeFlag(nodeId, flag, event) {
         });
         const result = await response.json();
         if (!result.ok) throw new Error(result.error || 'save failed');
+        if (typeof updatePrivateChatsList === 'function') updatePrivateChatsList();
     } catch (e) {
         console.error('toggleNodeFlag error:', e);
         node[flag] = previous;
         if (typeof updateNodesTable === 'function') updateNodesTable();
+        if (typeof updatePrivateChatsList === 'function') updatePrivateChatsList();
     }
 }
 

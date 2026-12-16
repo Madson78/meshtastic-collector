@@ -37,6 +37,8 @@
 <script src="/static/app-bot.js"></script>
 <script src="/static/app-tabs.js"></script>
 <script src="/static/app-map.js"></script>
+<script src="/static/discovery.js"></script>
+<script src="/static/discovery-map.js"></script>
 <script src="/static/app-init.js"></script>
 </head>
 <body>
@@ -94,6 +96,7 @@
             <div class="tab" onclick="showTab('traceroute', event)">🔍 Traceroute</div>
             <div class="tab" onclick="showTab('packets', event)">📦 Пакеты</div>
             <div class="tab" onclick="showTab('channels', event)">📻 Каналы</div>
+            <div class="tab" onclick="showTab('discovery', event)">📡 Сканирование MESH</div>
             <div class="tab" onclick="showTab('stats', event)">📊 Статистика</div>
             <div class="tab" onclick="showTab('map', event)">🗺️ Карта</div>
             <div class="tab" onclick="showTab('bot', event)">🤖 БОТ</div>
@@ -300,6 +303,183 @@
             <div class="table-wrap" style="padding: 20px;">
                 <div id="channels-container">
                     <div style="text-align:center;padding:40px;">🔄 Загрузка информации о каналах...</div>
+                </div>
+            </div>
+        </div>
+
+        <div class="panel" id="panel-discovery">
+            <div class="chat-header" style="display: flex; justify-content: space-between; align-items: center;">
+                <span>📡 СКАНИРОВАНИЕ MESH</span>
+                <span id="discovery-state-label" class="discovery-state-badge">Ожидание</span>
+            </div>
+            <div style="padding: 20px; overflow-y: auto;">
+                <div class="config-section">
+                    <div class="config-section-title">⚙️ НАСТРОЙКИ СКАНИРОВАНИЯ</div>
+                    <div class="discovery-controls">
+                        <div class="discovery-presets-box">
+                            <div class="discovery-label">Пресеты LoRa для сканирования:</div>
+                            <div id="discovery-presets" class="discovery-presets-grid">Загрузка…</div>
+                            <div class="discovery-hint">Выбрано пресетов: <span id="discovery-presets-count">0</span></div>
+                        </div>
+                        <div class="discovery-timer-box">
+                            <div class="discovery-label">⏱ Таймер на пресет</div>
+                            <div class="discovery-timer-row">
+                                <input type="number" id="discovery-timer-minutes" min="1" max="1440" step="1" value="5">
+                                <span>минут</span>
+                                <label class="toggle-switch" title="Включить/выключить автоматическое переключение по таймеру">
+                                    <input type="checkbox" id="discovery-timer-enabled" checked onchange="onDiscoveryTimerToggle()">
+                                    <span class="toggle-slider"></span>
+                                </label>
+                                <span id="discovery-timer-enabled-label">Таймер включён</span>
+                            </div>
+                            <div class="discovery-hint" id="discovery-timer-hint">Пресеты переключаются автоматически по истечении заданного времени.</div>
+                            <div class="discovery-timer-progress" title="Прогресс таймера текущего пресета">
+                                <div class="discovery-timer-progress-track">
+                                    <div id="discovery-timer-progress-bar"></div>
+                                </div>
+                                <span id="discovery-timer-progress-text">Таймер не активен</span>
+                            </div>
+                            <div class="discovery-buttons">
+                                <button class="btn-primary" id="discovery-start-btn" onclick="startDiscoveryScan()">▶️ Начать сканирование</button>
+                                <button class="btn-secondary" id="discovery-next-btn" onclick="nextDiscoveryPreset()" disabled>⏭ Следующий пресет</button>
+                                <button class="btn-danger" id="discovery-stop-btn" onclick="stopDiscoveryScan()" disabled>⏹ Остановить</button>
+                                <button class="btn-secondary" onclick="loadDiscoveryStatus(); loadDiscoveryResults();">🔄 Обновить</button>
+                            </div>
+                            <div class="discovery-warning">⚠️ На время сканирования нода временно сменит LoRa-пресет и основной канал на стандартный публичный. После завершения или остановки исходные настройки будут восстановлены.</div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="config-section">
+                    <div class="config-section-title">📈 ХОД СКАНИРОВАНИЯ</div>
+                    <div id="discovery-status-text" class="discovery-status-text">Ожидание запуска</div>
+                    <div class="discovery-progress"><div id="discovery-progress-bar"></div></div>
+                    <div class="discovery-live-grid">
+                        <div><span>Текущий пресет</span><b id="discovery-current-preset">—</b></div>
+                        <div><span>Таймер</span><b id="discovery-timer-remaining">—</b></div>
+                        <div><span>Пакетов</span><b id="discovery-live-packets">0</b></div>
+                        <div><span>Узлов</span><b id="discovery-live-nodes">0</b></div>
+                        <div><span>Напрямую</span><b id="discovery-live-direct">0</b></div>
+                        <div><span>Ретрансляций</span><b id="discovery-live-relayed">0</b></div>
+                        <div><span>Дубли</span><b id="discovery-live-dup">0</b></div>
+                        <div><span>Битые</span><b id="discovery-live-bad">0</b></div>
+                        <div><span>Средний SNR</span><b id="discovery-live-snr">—</b></div>
+                        <div><span>Средний RSSI</span><b id="discovery-live-rssi">—</b></div>
+                    </div>
+                </div>
+
+                <div class="config-section">
+                    <div class="config-section-title">🗺️ КАРТА НАЙДЕННЫХ НОД</div>
+                    <div class="discovery-map-toolbar">
+                        <label>Пресет:
+                            <select id="discovery-map-preset" onchange="onDiscoveryMapPresetChange()">
+                                <option value="all">Все пресеты</option>
+                            </select>
+                        </label>
+                        <label style="display:inline-flex;align-items:center;gap:5px;">
+                            <input type="checkbox" id="discovery-map-topology" checked onchange="renderDiscoveryMap()"> связи NeighborInfo
+                        </label>
+                        <button class="btn-secondary" onclick="loadDiscoveryMapTiles()">🗺️ Загрузить карту</button>
+                        <button class="btn-secondary" onclick="fitDiscoveryMap()">🔍 Вписать</button>
+                        <span id="discovery-map-status" class="discovery-hint"></span>
+                    </div>
+                    <div class="discovery-map-wrap">
+                        <canvas id="discovery-map-canvas"></canvas>
+                        <div id="discovery-map-empty" class="discovery-map-empty">Нет нод с координатами</div>
+                    </div>
+                </div>
+
+                <div class="config-section">
+                    <div class="config-section-title">💾 СОХРАНЁННЫЕ РЕЗУЛЬТАТЫ ПО ПРЕСЕТАМ И ВРЕМЕНИ</div>
+                    <div class="discovery-results-toolbar">
+                        <label>Сессия:
+                            <select id="discovery-session-select" onchange="onDiscoverySessionChange()">
+                                <option value="">Все сессии</option>
+                            </select>
+                        </label>
+                        <button class="btn-secondary" onclick="loadDiscoveryHistory(); loadDiscoveryResults();">🔄 Обновить</button>
+                    </div>
+                    <div id="discovery-recommendation" class="discovery-recommendation" style="display:none;"></div>
+                    <div class="table-wrap">
+                        <table class="discovery-results-table">
+                            <thead>
+                                <tr>
+                                    <th>Время</th>
+                                    <th>Пресет</th>
+                                    <th>Длительность</th>
+                                    <th>Пакеты</th>
+                                    <th>Узлы</th>
+                                    <th>Напрямую</th>
+                                    <th>Ретр.</th>
+                                    <th>Дубли</th>
+                                    <th>Битые</th>
+                                    <th>SNR</th>
+                                    <th>RSSI</th>
+                                    <th>Статус</th>
+                                    <th>Экспорт</th>
+                                </tr>
+                            </thead>
+                            <tbody id="discovery-results-body">
+                                <tr><td colspan="13" style="text-align:center;color:#94a3b8;padding:20px;">Загрузка…</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <div id="discovery-result-detail" style="display: none; margin-top: 16px;">
+                        <div class="config-section-title" id="discovery-result-detail-title">УЗЛЫ ПРЕСЕТА</div>
+                        <div class="table-wrap">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Имя</th>
+                                        <th>ID</th>
+                                        <th>Модель</th>
+                                        <th>Хопы</th>
+                                        <th>Пакеты</th>
+                                        <th>SNR</th>
+                                        <th>RSSI</th>
+                                        <th>Координаты</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="discovery-nodes-body"></tbody>
+                            </table>
+                        </div>
+                        <div id="discovery-neighbors-section" style="display: none; margin-top: 16px;">
+                            <div class="config-section-title">СВЯЗИ NEIGHBORINFO</div>
+                            <div class="table-wrap">
+                                <table>
+                                    <thead>
+                                        <tr>
+                                            <th>Репортёр</th>
+                                            <th>Сосед</th>
+                                            <th>SNR</th>
+                                            <th>Последний приём</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody id="discovery-neighbors-body"></tbody>
+                                </table>
+                            </div>
+                        </div>
+                        <div id="discovery-beacons-section" style="display: none; margin-top: 16px;">
+                            <div class="config-section-title">MESH BEACON</div>
+                            <div class="table-wrap">
+                                <table>
+                                    <thead>
+                                        <tr>
+                                            <th>От</th>
+                                            <th>Сообщение</th>
+                                            <th>Канал</th>
+                                            <th>Пресет</th>
+                                            <th>Регион</th>
+                                            <th>Слот</th>
+                                            <th>PSK</th>
+                                            <th>Действие</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody id="discovery-beacons-body"></tbody>
+                                </table>
+                            </div>
+                        </div>
+                    </div>
                 </div>
             </div>
         </div>

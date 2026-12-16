@@ -235,10 +235,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def _json(self, data, code=200):
         body = json.dumps(data, ensure_ascii=False, default=str).encode()
-        self.send_response(code)
-        self.send_header('Content-Type', 'application/json')
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            return
     
     def _serve_static(self, path):
         filepath = resolve_static_path(path)
@@ -297,6 +300,16 @@ class Handler(BaseHTTPRequestHandler):
             raw = self._proxy_request(path, method=method, data=data, timeout=timeout)
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
+            if path.startswith('/api/display/') or path.startswith('/api/discovery/'):
+                self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            self.wfile.write(raw)
+        except HTTPError as e:
+            raw = e.read()
+            self.send_response(e.code)
+            self.send_header('Content-Type', 'application/json')
+            if path.startswith('/api/display/') or path.startswith('/api/discovery/'):
+                self.send_header('Cache-Control', 'no-store')
             self.end_headers()
             self.wfile.write(raw)
         except Exception as e:
@@ -779,7 +792,8 @@ class Handler(BaseHTTPRequestHandler):
                 or self.path.startswith('/api/packets')
                 or self.path.startswith('/api/updater')
                 or self.path.startswith('/api/firmware')
-                or self.path.startswith('/api/display/')):
+                or self.path.startswith('/api/display/')
+                or self.path.startswith('/api/discovery/')):
             return self._proxy_json(self.path)
 
         self.send_response(404)
@@ -1202,7 +1216,8 @@ class Handler(BaseHTTPRequestHandler):
         if (self.path in ('/api/chat_notifications', '/api/nodes/flag')
                 or self.path.startswith('/api/updater/')
                 or self.path.startswith('/api/firmware/')
-                or self.path.startswith('/api/display/')):
+                or self.path.startswith('/api/display/')
+                or self.path.startswith('/api/discovery/')):
             return self._proxy_json(self.path, method='POST', timeout=30)
 
         self.send_response(404)

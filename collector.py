@@ -53,6 +53,8 @@ import node_utils
 import ack_nak
 import app_config
 import display_mirror
+import discovery
+import firmware_store
 from db_integrity import check_db_integrity
 
 # Подавляем шумные ошибки парсинга при старте
@@ -991,6 +993,90 @@ def init_db():
             packet_id INTEGER NOT NULL, node_id TEXT, channel_id TEXT,
             status TEXT NOT NULL, error_reason TEXT,
             sent_at TEXT NOT NULL, acked_at TEXT)""")
+
+        cursor.execute("""CREATE TABLE IF NOT EXISTS discovery_sessions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            status TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            finished_at TEXT,
+            dwell_seconds REAL NOT NULL,
+            timer_enabled INTEGER NOT NULL DEFAULT 1,
+            presets_json TEXT,
+            home_lora_b64 TEXT,
+            home_channel_b64 TEXT,
+            home_preset TEXT,
+            current_preset TEXT,
+            error TEXT,
+            restore_pending INTEGER NOT NULL DEFAULT 0)""")
+
+        cursor.execute("""CREATE TABLE IF NOT EXISTS discovery_results (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id INTEGER NOT NULL,
+            preset TEXT NOT NULL,
+            preset_label TEXT,
+            started_at TEXT,
+            finished_at TEXT,
+            duration_seconds REAL DEFAULT 0,
+            packets_rx INTEGER DEFAULT 0,
+            packets_bad INTEGER DEFAULT 0,
+            packets_dup INTEGER DEFAULT 0,
+            nodes_total INTEGER DEFAULT 0,
+            nodes_direct INTEGER DEFAULT 0,
+            nodes_relayed INTEGER DEFAULT 0,
+            avg_snr REAL,
+            avg_rssi REAL,
+            channel_util REAL,
+            air_util_tx REAL,
+            live INTEGER DEFAULT 0,
+            UNIQUE(session_id, preset))""")
+
+        cursor.execute("""CREATE TABLE IF NOT EXISTS discovery_nodes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id INTEGER NOT NULL,
+            preset TEXT NOT NULL,
+            node_id TEXT NOT NULL,
+            long_name TEXT,
+            short_name TEXT,
+            hw_model TEXT,
+            role TEXT,
+            hops INTEGER,
+            direct INTEGER DEFAULT 0,
+            packets INTEGER DEFAULT 0,
+            snr REAL,
+            rssi REAL,
+            latitude REAL,
+            longitude REAL,
+            altitude REAL,
+            battery_level INTEGER,
+            last_heard TEXT,
+            source TEXT DEFAULT 'direct',
+            UNIQUE(session_id, preset, node_id))""")
+
+        cursor.execute("""CREATE TABLE IF NOT EXISTS discovery_neighbors (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id INTEGER NOT NULL,
+            preset TEXT NOT NULL,
+            reporter_id TEXT NOT NULL,
+            neighbor_id TEXT NOT NULL,
+            snr REAL,
+            last_rx_time INTEGER,
+            last_heard TEXT,
+            UNIQUE(session_id, preset, reporter_id, neighbor_id))""")
+
+        cursor.execute("""CREATE TABLE IF NOT EXISTS discovery_beacons (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id INTEGER NOT NULL,
+            preset TEXT NOT NULL,
+            from_id TEXT,
+            message TEXT,
+            offer_channel_name TEXT NOT NULL DEFAULT '',
+            offer_channel_psk_b64 TEXT NOT NULL DEFAULT '',
+            offer_use_aead INTEGER DEFAULT 0,
+            offer_region INTEGER DEFAULT 0,
+            offer_preset TEXT NOT NULL DEFAULT '',
+            offer_frequency_slot INTEGER DEFAULT 0,
+            seen_at TEXT,
+            UNIQUE(session_id, preset, from_id, offer_channel_name, offer_preset, offer_region, offer_frequency_slot))""")
         
         # Индексы
         indexes = [
@@ -1576,6 +1662,8 @@ def _send_text_now(text: str, dest: str, channel: int = 0, want_ack: bool = True
                 cur.execute(
                     "UPDATE messages SET delivery_status='SENT' WHERE id=?", (message_id,)
                 )
+
+        print(f"[ACK2.8] sent packet_id={packet_id} request_id={getattr(result, 'id', None)} dest={display_dest} channel={channel_idx} want_ack={want_ack} registered={registered}")
         
         return {
             'ok': True,
@@ -1643,6 +1731,14 @@ ack_nak.set_retry_callback(retry_nak_message)
 
 
 def onReceive(packet, interface):
+    # Во время сканирования MESH пакеты публичного эфира идут только в
+    # коллектор скана и не засоряют чаты/статистику основной сети.
+    try:
+        if discovery.is_scanning():
+            discovery.on_packet(packet)
+            return
+    except Exception as e:
+        print(f"[Discovery] onReceive hook error: {e}")
     ts = now()
     from_id = packet.get('fromId') or node_utils.node_num_to_id(packet.get('from'))
     to_id = packet.get('toId') or node_utils.node_num_to_id(packet.get('to'), is_dest=True)
@@ -1977,6 +2073,10 @@ def onConnection(interface, topic=pub.AUTO_TOPIC):
     schedule_firmware_sync()
 
     interface_ready.set()
+    try:
+        discovery.on_connection(interface)
+    except Exception as e:
+        print(f"⚠️ Сканирование MESH: восстановление после подключения: {e}")
     try:
         display_mirror.on_interface_ready()
     except Exception as e:
@@ -2426,6 +2526,10 @@ def onClientNotification(notification, interface=None):
         msg = getattr(notification, 'message', '')
         reply_id = getattr(notification, 'reply_id', None)
         print(f"[NOTIFY] {tname}: {msg} (reply_id={reply_id})")
+        try:
+            firmware_store.handle_client_notification(tname, msg)
+        except Exception:
+            pass
     except Exception as e:
         print(f"[NOTIFY] parse error: {e}")
 
@@ -2465,54 +2569,14 @@ def onNodeUpdated(node=None, interface=None, topic=pub.AUTO_TOPIC, **kwargs):
 
 
 def node_name_sync_worker():
-    """Один раз запрашивает NodeInfo у каждого появившегося узла без имени.
+    """Автоматические NodeInfo-запросы отключены.
 
-    Повторные автоматические запросы не делаются, чтобы не засорять эфир;
-    при необходимости пользователь может обновить узел вручную.
+    Раньше здесь отправлялись запросы узлам без имени, но это создавало эфирный
+    флуд (особенно после перезапуска коллектора). Имя обновляется только когда
+    узел сам пришлёт валидный NodeInfo/обновление, либо вручную кнопкой
+    «Обновить» в UI.
     """
-    while graceful.running and not graceful.shutdown_event.is_set():
-        try:
-            if not node_utils.is_interface_online():
-                graceful.shutdown_event.wait(10)
-                continue
-            with interface_lock:
-                iface = iface_ref[0] if iface_ref else None
-            if not iface or getattr(iface, 'myInfo', None) is None:
-                graceful.shutdown_event.wait(10)
-                continue
-            my_id = get_my_id() or ''
-            with get_db() as cur:
-                rows = cur.execute(
-                    "SELECT node_id, long_name, hw_model, temp_name, last_seen FROM nodes"
-                ).fetchall()
-            candidates = []
-            for node_id, long_name, hw_model, temp_name, last_seen in rows:
-                if not _node_needs_name_sync(node_id, long_name, hw_model, temp_name, my_id):
-                    continue
-                if node_utils.node_name_was_auto_requested(node_id):
-                    continue
-                candidates.append((last_seen or '', node_id))
-            candidates.sort(reverse=True)
-            for _, node_id in candidates:
-                if not graceful.running or graceful.shutdown_event.is_set():
-                    break
-                if not node_utils.is_interface_online():
-                    break
-                if node_utils.node_name_was_auto_requested(node_id):
-                    continue
-                node_utils.mark_node_name_auto_requested(node_id)
-                print(f"[NodeSync] 🔄 Запрос NodeInfo для узла без имени: {node_id}")
-                result = node_utils.request_node_info(node_id, timeout_sec=12)
-                if result.get('success'):
-                    data = result.get('data') or {}
-                    print(f"[NodeSync] ✅ Имя получено: {node_id} → {data.get('longName', '?')}")
-                else:
-                    print(f"[NodeSync] ⚠️ {node_id}: {result.get('message', 'нет ответа')}")
-                if graceful.shutdown_event.wait(2):
-                    break
-        except Exception as e:
-            print(f"[NodeSync] error: {e}")
-        graceful.shutdown_event.wait(15)
+    return
 
 
 def main():
@@ -2530,11 +2594,9 @@ def main():
     pub.subscribe(onConnection, "meshtastic.connection.established")
     pub.subscribe(onDisconnect, "meshtastic.connection.lost")
 
-    name_sync_thread = threading.Thread(
-        target=node_name_sync_worker, daemon=True, name="NodeNameSync"
-    )
-    name_sync_thread.start()
-    graceful.register_thread(name_sync_thread)
+    # NodeNameSync worker отключён: авто-запросы NodeInfo создавали эфирный флуд
+    # после перезапуска коллектора. Имена обновляются при приходе NodeInfo от узла
+    # или вручную кнопкой «Обновить» в UI.
     
     trace_module.init_traceroute(
         db_instance=db,
@@ -2585,6 +2647,20 @@ def main():
         'client_count': ws_module.get_clients_count,
     })
     print("📺 Зеркало экрана ноды инициализировано")
+
+    discovery.init_discovery({
+        'get_db': get_db_connection,
+        'iface_ref': iface_ref,
+        'interface_lock': interface_lock,
+        'interface_ready': interface_ready,
+        'notify': ws_module.notify_discovery_update,
+        'get_my_id': get_my_id,
+        'is_config_busy': lambda: (
+            bool(firmware_store.get_ota_task().get('running'))
+            or node_utils.is_nodedb_reset_wait_active()
+        ),
+    })
+    print("📡 Сканирование MESH инициализировано")
     
     api_config = {
         'api_port': API_PORT,
@@ -2608,6 +2684,7 @@ def main():
         'node_utils': node_utils,
         'ack_nak': ack_nak,
         'display': display_mirror,
+        'discovery': discovery,
         'send_text_with_ack': send_text_with_ack
     }
     api.init_api(api_config, api_deps)

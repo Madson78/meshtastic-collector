@@ -37,6 +37,34 @@ MIN_FIRMWARE_VERSION = (2, 7, 18)
 _index_lock = threading.RLock()
 _ota_lock = threading.RLock()
 
+# Уведомления прошивки (ClientNotification), полученные во время текущей OTA-задачи.
+_ota_events: List[Dict[str, str]] = []
+
+# Сколько ждём ответ устройства на запрос перехода в OTA-режим.
+OTA_SWITCH_WAIT_SECONDS = 5.0
+
+# Уведомления, означающие отказ устройства начать OTA (прошивка Meshtastic 2.8+).
+_OTA_REJECTION_HINTS = {
+    'OTA_INVALID_HASH': 'Устройство отклонило OTA: неверный хеш файла прошивки.',
+    'OTA_LOADER_PARTITION_MISSING': (
+        'Устройство отклонило OTA: не найден раздел OTA Loader.'
+    ),
+    'OTA_LOADER_INVALID': (
+        'Устройство отклонило OTA: OTA Loader отсутствует или повреждён.'
+    ),
+    'OTA_MODE_UNSUPPORTED': (
+        'Устройство отклонило OTA: OTA Loader не поддерживает режим WiFi.'
+    ),
+    'OTA_PARTITION_SWITCH_FAILED': (
+        'Устройство не смогло переключиться на OTA-раздел.'
+    ),
+}
+
+_OTA_USB_HINT = (
+    ' OTA по WiFi на этой ноде сейчас невозможно: прошейте прошивку по USB '
+    '(с валидным OTA Loader), после чего повторите OTA по WiFi.'
+)
+
 _ota_task: Dict[str, Any] = {
     'running': False,
     'status': 'idle',
@@ -449,6 +477,57 @@ def get_ota_task() -> dict:
         return dict(_ota_task)
 
 
+def handle_client_notification(type_name: str, message: str = '') -> None:
+    """Сохранить ClientNotification прошивки для работающей OTA-задачи.
+
+    Вызывается из collector.onClientNotification. Вне активной OTA-задачи
+    уведомления игнорируются.
+    """
+    if not type_name:
+        return
+    with _ota_lock:
+        if not _ota_task.get('running'):
+            return
+        _ota_events.append({'type': str(type_name), 'message': str(message or '')})
+
+
+def _ota_error_from_notification(type_name: str, message: str = '') -> str:
+    text = _OTA_REJECTION_HINTS.get(type_name) or (
+        f'Устройство отклонило OTA ({type_name}).'
+    )
+    text += f' [{type_name}]'
+    if type_name in ('OTA_LOADER_INVALID', 'OTA_LOADER_PARTITION_MISSING'):
+        text += _OTA_USB_HINT
+    if message:
+        text += f' Ответ устройства: {message}'
+    return text
+
+
+def _wait_for_ota_switch(timeout: Optional[float] = None) -> tuple:
+    """Дождаться реакции ноды на startOTA.
+
+    Возвращает (ok, error_message). При отказе устройства (OTA_LOADER_INVALID
+    и т.п.) сразу возвращает ошибку, чтобы не пытаться подключаться к OTA-порту.
+    При OTA_REBOOTING или отсутствии уведомления возвращает (True, None).
+    """
+    wait = OTA_SWITCH_WAIT_SECONDS if timeout is None else timeout
+    deadline = time.monotonic() + wait
+    while True:
+        with _ota_lock:
+            events = list(_ota_events)
+        for event in events:
+            type_name = event.get('type') or ''
+            if type_name == 'OTA_REBOOTING':
+                return True, None
+            if type_name in _OTA_REJECTION_HINTS:
+                return False, _ota_error_from_notification(
+                    type_name, event.get('message') or ''
+                )
+        if time.monotonic() >= deadline:
+            return True, None
+        time.sleep(0.1)
+
+
 def _node_firmware_version(iface: Any) -> Optional[str]:
     metadata = getattr(iface, 'metadata', None)
     if metadata is None:
@@ -465,6 +544,7 @@ def start_ota(firmware_id: Optional[str], iface_ref: list, interface_lock) -> di
     with _ota_lock:
         if _ota_task.get('running'):
             raise RuntimeError('Обновление уже выполняется')
+        _ota_events.clear()
         _ota_task.update({
             'running': True,
             'status': 'running',
@@ -554,13 +634,21 @@ def _ota_worker(entry: dict, iface_ref: list, interface_lock) -> None:
             progress=3,
             message='Запрос перехода ноды в OTA-режим...',
         )
+        started_at = time.monotonic()
         local_node.startOTA(
             ota_mode=admin_pb2.OTAMode.OTA_WIFI,
             ota_file_hash=ota.hash_bytes(),
         )
 
         _set_task(phase='waiting', progress=4, message='Ожидание OTA-режима...')
-        time.sleep(5)
+        ok, switch_error = _wait_for_ota_switch(OTA_SWITCH_WAIT_SECONDS)
+        if not ok:
+            raise RuntimeError(switch_error)
+
+        # Как и раньше, даём ноде время перезагрузиться в OTA Loader.
+        remaining = 5.0 - (time.monotonic() - started_at)
+        if remaining > 0:
+            time.sleep(remaining)
 
         def on_progress(sent: int, total: int) -> None:
             percent = int(sent * 100 / total) if total else 0

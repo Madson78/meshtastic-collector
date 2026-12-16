@@ -34,6 +34,10 @@ const elements = {
     textContent: '', disabled: false, style: {},
     classList: { add: noop, remove: noop },
   },
+  'display-mirror-next-screen': {
+    textContent: '', disabled: true, style: {}, title: '',
+    classList: { add: noop, remove: noop },
+  },
 };
 const sandbox = {
   console: { log: noop, error: noop, warn: noop },
@@ -81,6 +85,13 @@ assert.deepStrictEqual(px(1, 0), [7, 11, 18, 255], 'пиксель (1,0) дол�
 assert.deepStrictEqual(px(7, 7), [139, 233, 253, 255], 'пиксель (7,7) должен быть включён');
 assert.ok(elements['display-mirror-status'].textContent.includes('8×8'));
 assert.ok(elements['display-mirror-status'].textContent.includes('12:00:00'));
+assert.strictEqual(typeof sandbox.displayNextScreen, 'function');
+sandbox.displayMirrorState.mirroring = false;
+sandbox.updateDisplayMirrorButton();
+assert.strictEqual(elements['display-mirror-next-screen'].disabled, true);
+sandbox.displayMirrorState.mirroring = true;
+sandbox.updateDisplayMirrorButton();
+assert.strictEqual(elements['display-mirror-next-screen'].disabled, false);
 
 // RGB565 прямоугольник 16x8 чистого красного.
 const rectBytes = Buffer.alloc(16 * 8 * 2);

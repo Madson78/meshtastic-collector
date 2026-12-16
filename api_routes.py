@@ -90,9 +90,17 @@ FIRMWARE_GET: List[Route] = [
     Route('/api/firmware/backups', '_handle_firmware_backups', mode='exact_or_query'),
     Route('/api/firmware', '_handle_firmware_list', mode='exact_or_query'),
 ]
+
+DISCOVERY_GET: List[Route] = [
+    Route('/api/discovery/presets', '_handle_discovery_presets'),
+    Route('/api/discovery/status', '_handle_discovery_status'),
+    Route('/api/discovery/results', '_handle_discovery_results', mode='exact_or_query'),
+    Route('/api/discovery/history', '_handle_discovery_history', mode='exact_or_query'),
+]
+
 GET_ROUTES: List[Route] = (
     SYSTEM_GET + NODES_GET + MESSAGES_GET + CONFIG_GET
-    + ACK_GET + PACKETS_GET + UPDATER_GET + FIRMWARE_GET
+    + ACK_GET + PACKETS_GET + UPDATER_GET + FIRMWARE_GET + DISCOVERY_GET
 )
 
 
@@ -117,6 +125,7 @@ NODES_POST: List[Route] = [
 DISPLAY_POST: List[Route] = [
     Route('/api/display/request', '_handle_display_request'),
     Route('/api/display/mirror', '_handle_display_mirror'),
+    Route('/api/display/input', '_handle_display_input'),
 ]
 
 CONFIG_POST: List[Route] = [
@@ -154,7 +163,13 @@ FIRMWARE_POST: List[Route] = [
     Route('/api/firmware/ota', '_handle_firmware_ota'),
 ]
 
+DISCOVERY_POST: List[Route] = [
+    Route('/api/discovery/start', '_handle_discovery_start'),
+    Route('/api/discovery/stop', '_handle_discovery_stop'),
+    Route('/api/discovery/next', '_handle_discovery_next'),
+]
+
 POST_ROUTES: List[Route] = (
     MESSAGES_POST + NODES_POST + BOT_POST + ACK_POST + CHAT_POST
-    + UPDATER_POST + FIRMWARE_POST + DISPLAY_POST + CONFIG_POST
+    + UPDATER_POST + FIRMWARE_POST + DISPLAY_POST + CONFIG_POST + DISCOVERY_POST
 )

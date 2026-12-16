@@ -48,6 +48,7 @@ class FirmwareStoreTests(unittest.TestCase):
         firmware_store.MAX_FIRMWARE_SIZE = ORIGINAL_MAX_SIZE
         with firmware_store._ota_lock:
             firmware_store._ota_task.update(IDLE_TASK)
+            firmware_store._ota_events.clear()
 
     def tearDown(self):
         firmware_store.FIRMWARE_DIR = ORIGINAL_DIR
@@ -57,6 +58,7 @@ class FirmwareStoreTests(unittest.TestCase):
         firmware_store.MAX_FIRMWARE_SIZE = ORIGINAL_MAX_SIZE
         with firmware_store._ota_lock:
             firmware_store._ota_task.update(IDLE_TASK)
+            firmware_store._ota_events.clear()
 
     def test_save_list_and_delete(self):
         entry = firmware_store.save_firmware('heltec-v4.bin', '2.8.4', b'firmware-bytes')
@@ -129,6 +131,43 @@ class FirmwareStoreTests(unittest.TestCase):
             firmware_store._ota_task.update(running=True, firmware_id=entry['id'])
         with self.assertRaises(RuntimeError):
             firmware_store.delete_firmware(entry['id'])
+
+    def test_ota_aborts_on_ota_loader_invalid_notification(self):
+        entry = firmware_store.save_firmware('a.bin', '2.8.4', b'firmware')
+        calls = []
+
+        class FakeLocalNode:
+            def startOTA(self, **kwargs):
+                calls.append(kwargs)
+                firmware_store.handle_client_notification(
+                    'OTA_LOADER_INVALID',
+                    'Cannot start OTA: Device does have a valid OTA Loader.',
+                )
+
+        iface = types.SimpleNamespace(
+            hostname='192.168.88.34',
+            localNode=FakeLocalNode(),
+            metadata=types.SimpleNamespace(firmware_version='2.8.4.54c4bfa'),
+        )
+        backup = {'id': 'b1', 'yaml_name': 'config.yaml'}
+        with mock.patch.object(
+            firmware_store, 'create_config_backup', return_value=backup,
+        ):
+            firmware_store.start_ota(entry['id'], [iface], threading.RLock())
+            deadline = time.time() + 5
+            task = firmware_store.get_ota_task()
+            while task['running'] and time.time() < deadline:
+                time.sleep(0.01)
+                task = firmware_store.get_ota_task()
+
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(task['running'])
+        self.assertEqual(task['status'], 'error')
+        self.assertIn('OTA_LOADER_INVALID', task['message'])
+        self.assertIn('OTA Loader', task['message'])
+        self.assertIn('USB', task['message'])
+        self.assertIn('Cannot start OTA', task['message'])
+        self.assertNotIn('Connection refused', task['message'])
 
     def test_ota_aborts_when_backup_fails(self):
         entry = firmware_store.save_firmware('a.bin', '1.0', b'abc')

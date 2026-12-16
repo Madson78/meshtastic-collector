@@ -47,6 +47,7 @@ get_db_func = None
 node_utils = None
 ack_nak_module = None
 display_module = None
+discovery_module = None
 send_text_with_ack_func = None
 
 # Конфигурация подключения
@@ -206,11 +207,14 @@ def require_auth(func):
             return func(self, *args, **kwargs)
         auth_header = self.headers.get('Authorization', '')
         if not auth_header.startswith('Bearer ') or auth_header[7:] != API_KEY:
-            self.send_response(401)
-            self.send_header('Content-Type', 'application/json')
-            self.send_header('WWW-Authenticate', 'Bearer')
-            self.end_headers()
-            self.wfile.write(json.dumps({'error': 'Unauthorized'}).encode())
+            try:
+                self.send_response(401)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('WWW-Authenticate', 'Bearer')
+                self.end_headers()
+                self.wfile.write(json.dumps({'error': 'Unauthorized'}).encode())
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                return
             return
         return func(self, *args, **kwargs)
     return wrapper
@@ -680,11 +684,15 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def _json(self, data, code=200):
         body = json.dumps(data, ensure_ascii=False, default=str).encode()
-        self.send_response(code)
-        self._cors()
-        self.send_header('Content-Type', 'application/json')
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self._cors()
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            # Клиент закрыл соединение (poll/refresh/timeout) — это не ошибка API.
+            return
 
     def do_OPTIONS(self):
         self.send_response(204)
@@ -702,6 +710,21 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return handler(path.rsplit('/', 1)[-1])
             return handler()
         self._json({'error': 'not found'}, 404)
+
+    def _discovery_busy_response(self):
+        """Вернуть 409, если сейчас идёт сканирование MESH."""
+        if discovery_module is None:
+            return False
+        try:
+            if discovery_module.is_active():
+                self._json({
+                    'ok': False,
+                    'error': 'Идёт сканирование MESH — остановите его перед изменением настроек ноды',
+                }, 409)
+                return True
+        except Exception:
+            pass
+        return False
 
     def _handle_health(self):
         return self._json(get_health_status())
@@ -1062,6 +1085,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             return self._json({'error': str(e)}, 500)
 
     def _handle_lora_config_save(self):
+        if self._discovery_busy_response():
+            return
         body = read_json_body(self)
         field = body.get('field') if isinstance(body, dict) else None
         if not field:
@@ -1103,6 +1128,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             return self._json({'error': str(e)}, 500)
 
     def _handle_device_config_save(self):
+        if self._discovery_busy_response():
+            return
         body = read_json_body(self)
         field = body.get('field') if isinstance(body, dict) else None
         if not field:
@@ -1683,6 +1710,40 @@ class ApiHandler(BaseHTTPRequestHandler):
             print(f"[API ERROR] display mirror: {e}")
             return self._json({'ok': False, 'error': str(e)}, 500)
 
+    def _handle_display_input(self):
+        if not display_module:
+            return self._json({'ok': False, 'error': 'display module unavailable'}, 503)
+        body = read_json_body(self) or {}
+        # Кнопка переключения экранов работает только при активном зеркале.
+        if not display_module.is_mirroring():
+            return self._json({'ok': False, 'error': 'Сначала включите «Показать экран»'}, 409)
+        with interface_lock:
+            iface = iface_ref[0] if iface_ref else None
+        if not iface:
+            return self._json({'ok': False, 'error': 'radio offline'}, 503)
+        try:
+            # RIGHT (20) = короткое переключение экрана. SELECT (10) на части
+            # устройств открывает меню (как долгое нажатие), поэтому не используем.
+            event_code = body.get('event_code', 20)
+            ok = display_module.send_input_event(
+                event_code=event_code,
+                kb_char=body.get('kb_char', 0),
+                touch_x=body.get('touch_x', 0),
+                touch_y=body.get('touch_y', 0),
+                iface=iface,
+            )
+            if not ok:
+                return self._json({'ok': False, 'error': 'input failed'}, 503)
+            # После переключения экрана попросим свежий кадр.
+            try:
+                display_module.request_frame(iface, force=True)
+            except Exception:
+                pass
+            return self._json({'ok': True})
+        except Exception as e:
+            print(f"[API ERROR] display input: {e}")
+            return self._json({'ok': False, 'error': str(e)}, 500)
+
     def _handle_updater_status(self):
         try:
             import updater
@@ -1797,6 +1858,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             return self._json({'ok': False, 'error': str(e)}, 500)
 
     def _handle_firmware_ota(self):
+        if self._discovery_busy_response():
+            return
         try:
             body = read_json_body(self)
             task = firmware_store.start_ota(body.get('id'), iface_ref, interface_lock)
@@ -2242,6 +2305,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         """
         global _task_counter
         print("[API] ===== _handle_nodes_delete CALLED =====")
+        if self._discovery_busy_response():
+            return
         
         length = int(self.headers.get('Content-Length', 0))
         
@@ -2378,6 +2443,8 @@ class ApiHandler(BaseHTTPRequestHandler):
     def _handle_remove_from_device(self):
         """Удаляет один узел с устройства через node_utils (CLI)"""
         print("[API] ===== _handle_remove_from_device CALLED =====")
+        if self._discovery_busy_response():
+            return
         try:
             length = int(self.headers.get('Content-Length', 0))
             body = read_json_body(self)
@@ -2505,6 +2572,96 @@ class ApiHandler(BaseHTTPRequestHandler):
         except Exception as e:
             return self._json({'ok': False, 'error': str(e)}, 500)
 
+    # ==================== СКАНИРОВАНИЕ MESH ====================
+
+    def _handle_discovery_presets(self):
+        if discovery_module is None:
+            return self._json({'ok': False, 'error': 'discovery module unavailable'}, 503)
+        return self._json({'ok': True, 'presets': discovery_module.get_presets()})
+
+    def _handle_discovery_status(self):
+        if discovery_module is None:
+            return self._json({'ok': False, 'error': 'discovery module unavailable'}, 503)
+        try:
+            return self._json(discovery_module.get_status())
+        except Exception as e:
+            print(f"[API ERROR] discovery status: {e}")
+            return self._json({'ok': False, 'error': str(e)}, 500)
+
+    def _handle_discovery_results(self):
+        if discovery_module is None:
+            return self._json({'ok': False, 'error': 'discovery module unavailable'}, 503)
+        try:
+            params = parse_qs(urlparse(self.path).query)
+            session_id = params.get('session_id', [None])[0]
+            limit = params.get('limit', [100])[0]
+            include_nodes = params.get('nodes', ['0'])[0] not in ('0', '', 'false', 'False')
+            sid = int(session_id) if session_id not in (None, '') else None
+            return self._json(
+                discovery_module.get_results(session_id=sid, limit=limit, include_nodes=include_nodes)
+            )
+        except Exception as e:
+            print(f"[API ERROR] discovery results: {e}")
+            return self._json({'ok': False, 'error': str(e)}, 500)
+
+    def _handle_discovery_history(self):
+        if discovery_module is None:
+            return self._json({'ok': False, 'error': 'discovery module unavailable'}, 503)
+        try:
+            params = parse_qs(urlparse(self.path).query)
+            limit = params.get('limit', [30])[0]
+            return self._json(discovery_module.get_history(limit=limit))
+        except Exception as e:
+            print(f"[API ERROR] discovery history: {e}")
+            return self._json({'ok': False, 'error': str(e)}, 500)
+
+    def _handle_discovery_start(self):
+        if discovery_module is None:
+            return self._json({'ok': False, 'error': 'discovery module unavailable'}, 503)
+        try:
+            body = read_json_body(self)
+            if not isinstance(body, dict):
+                return self._json({'ok': False, 'error': 'invalid body'}, 400)
+            presets = body.get('presets') or []
+            dwell = body.get('dwell_seconds')
+            if dwell is None:
+                minutes = body.get('timer_minutes', 5)
+                dwell = float(minutes) * 60.0
+            timer_enabled = bool(body.get('timer_enabled', True))
+            custom_channels = body.get('custom_channels') or []
+            status = discovery_module.start_scan(
+                presets, dwell, timer_enabled=timer_enabled,
+                custom_channels=custom_channels,
+            )
+            return self._json(status)
+        except ValueError as e:
+            return self._json({'ok': False, 'error': str(e)}, 400)
+        except RuntimeError as e:
+            return self._json({'ok': False, 'error': str(e)}, 409)
+        except Exception as e:
+            print(f"[API ERROR] discovery start: {e}")
+            return self._json({'ok': False, 'error': str(e)}, 500)
+
+    def _handle_discovery_stop(self):
+        if discovery_module is None:
+            return self._json({'ok': False, 'error': 'discovery module unavailable'}, 503)
+        try:
+            return self._json(discovery_module.stop_scan())
+        except Exception as e:
+            print(f"[API ERROR] discovery stop: {e}")
+            return self._json({'ok': False, 'error': str(e)}, 500)
+
+    def _handle_discovery_next(self):
+        if discovery_module is None:
+            return self._json({'ok': False, 'error': 'discovery module unavailable'}, 503)
+        try:
+            return self._json(discovery_module.next_preset())
+        except RuntimeError as e:
+            return self._json({'ok': False, 'error': str(e)}, 409)
+        except Exception as e:
+            print(f"[API ERROR] discovery next: {e}")
+            return self._json({'ok': False, 'error': str(e)}, 500)
+
 
 def get_device_removal_status(task_id: str = None) -> Dict[str, Any]:
     """Возвращает статус асинхронных задач удаления"""
@@ -2571,7 +2728,7 @@ def init_api(config, deps):
     global db, db_lock, iface_ref, interface_lock, bot_module, trace_module, ws_module
     global get_name_func, get_my_id_func, get_db_func, node_utils
     global ack_nak_module, send_text_with_ack_func, TCP_HOST, TCP_PORT, running
-    global display_module
+    global display_module, discovery_module
     
     API_PORT = config.get('api_port', 8765)
     ENABLE_AUTH = config.get('enable_auth', False)
@@ -2595,6 +2752,7 @@ def init_api(config, deps):
     node_utils = deps.get('node_utils')
     ack_nak_module = deps.get('ack_nak')
     display_module = deps.get('display')
+    discovery_module = deps.get('discovery')
     send_text_with_ack_func = deps.get('send_text_with_ack')
     
     get_health_status.start_time = time.time()
