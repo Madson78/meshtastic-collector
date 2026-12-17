@@ -119,6 +119,7 @@ NODES_POST: List[Route] = [
     Route('/api/nodes/delete', '_handle_nodes_delete'),
     Route('/api/nodes/remove_from_device', '_handle_remove_from_device'),
     Route('/api/nodes/refresh', '_handle_node_refresh'),
+    Route('/api/nodes/neighbor_info', '_handle_node_neighbor_info'),
     Route('/api/nodes/flag', '_handle_node_flag'),
 ]
 

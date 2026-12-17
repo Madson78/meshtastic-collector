@@ -275,6 +275,31 @@ function isIgnoredServiceNode(nodeId) {
 }
 
 /**
+ * Представление статуса доставки исходящего сообщения (иконка/подпись/класс).
+ */
+function deliveryStatusView(status, errorReason) {
+    const value = String(status || 'SENT').toUpperCase();
+    switch (value) {
+        case 'SENDING':
+            return { icon: '⏳', title: 'Отправляется...', className: '' };
+        case 'ACK':
+        case 'DELIVERED':
+            return { icon: '✅', title: 'Подтверждено получателем', className: 'msg-delivered' };
+        case 'IMPLICIT_ACK':
+            return { icon: '📡', title: 'Отправлено в сеть, получателем не подтверждено', className: '' };
+        case 'NAK':
+            return { icon: '❌', title: errorReason ? `Не подтверждено: ${errorReason}` : 'Не подтверждено (NAK)', className: 'msg-failed' };
+        case 'TIMEOUT':
+            return { icon: '⏰', title: errorReason || 'Нет подтверждения (таймаут)', className: 'msg-failed' };
+        case 'FAILED':
+            return { icon: '❌', title: errorReason || 'Ошибка доставки', className: 'msg-failed' };
+        case 'SENT':
+        default:
+            return { icon: '📤', title: 'Отправлено (ожидание подтверждения)', className: '' };
+    }
+}
+
+/**
  * Делает функции доступными глобально для использования из других скриптов и HTML
  */
 window.escapeHtml = escapeHtml;
@@ -289,6 +314,7 @@ window.getHopsBadge = getHopsBadge;
 window.getCurrentDestination = getCurrentDestination;
 window.getChannelName = getChannelName;
 window.formatDateTime = formatDateTime;
+window.deliveryStatusView = deliveryStatusView;
 window.formatUnixTime = formatUnixTime;
 window.truncateText = truncateText;
 window.copyToClipboard = copyToClipboard;

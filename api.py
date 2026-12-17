@@ -89,6 +89,11 @@ rate_limiter = RateLimiter(max_requests=200, window_seconds=60)
 # Хранилище для фоновых задач удаления
 _device_removal_tasks = {}
 _device_removal_lock = threading.Lock()
+
+# Ограничение частоты запросов NeighborInfo (по узлу)
+_neighbor_request_lock = threading.Lock()
+_neighbor_request_times = {}
+NEIGHBOR_INFO_COOLDOWN_SECONDS = 30
 _task_counter = 0
 
 
@@ -966,12 +971,14 @@ class ApiHandler(BaseHTTPRequestHandler):
             return self._json([])
         cursor = conn.cursor()
         cursor.execute("""
-            SELECT id, ts, from_id, to_id, text, outgoing, hops_away, channel, packet_id, reply_id
+            SELECT id, ts, from_id, to_id, text, outgoing, hops_away, channel, packet_id, reply_id,
+                   delivery_status, error_reason
             FROM messages WHERE channel = ? ORDER BY ts DESC LIMIT ?
         """, (parse_channel_id(channel) or 0, limit))
         result = [{'id': r[0], 'ts': r[1], 'from_id': r[2], 'to_id': r[3], 'text': r[4],
                    'outgoing': r[5], 'hops_away': r[6], 'channel': r[7],
-                   'packet_id': r[8], 'reply_id': r[9]} for r in cursor.fetchall()]
+                   'packet_id': r[8], 'reply_id': r[9],
+                   'delivery_status': r[10], 'error_reason': r[11]} for r in cursor.fetchall()]
         return self._json(list(reversed(result)))
     
     def _handle_traceroutes(self):
@@ -1372,13 +1379,15 @@ class ApiHandler(BaseHTTPRequestHandler):
             return self._json([])
         cursor = conn.cursor()
         rows = cursor.execute("""
-            SELECT id, ts, from_id, to_id, text, outgoing, hops_away, packet_id, reply_id
+            SELECT id, ts, from_id, to_id, text, outgoing, hops_away, packet_id, reply_id,
+                   delivery_status, error_reason
             FROM messages WHERE (to_id IN ('broadcast', '^all', '') OR to_id IS NULL)
               AND (channel = 0 OR channel IS NULL) ORDER BY ts DESC LIMIT ?
         """, (lim,)).fetchall()
         result = [{
             'id': r[0], 'ts': r[1], 'from_id': r[2], 'to_id': r[3], 'text': r[4],
-            'outgoing': r[5], 'hops_away': r[6], 'packet_id': r[7], 'reply_id': r[8]
+            'outgoing': r[5], 'hops_away': r[6], 'packet_id': r[7], 'reply_id': r[8],
+            'delivery_status': r[9], 'error_reason': r[10]
         } for r in rows]
         return self._json(list(reversed(result)))
     
@@ -1399,20 +1408,23 @@ class ApiHandler(BaseHTTPRequestHandler):
             my_id = row[0] if row else None
         if dest:
             cursor.execute("""
-                SELECT id, ts, from_id, to_id, text, outgoing, hops_away, packet_id, reply_id
+                SELECT id, ts, from_id, to_id, text, outgoing, hops_away, packet_id, reply_id,
+                       delivery_status, error_reason
                 FROM messages WHERE ((from_id=? AND to_id=?) OR (from_id=? AND to_id=?))
                   AND (channel = 0 OR channel IS NULL) ORDER BY ts DESC LIMIT ?
             """, (my_id, dest, dest, my_id, lim))
         else:
             cursor.execute("""
-                SELECT id, ts, from_id, to_id, text, outgoing, hops_away, packet_id, reply_id
+                SELECT id, ts, from_id, to_id, text, outgoing, hops_away, packet_id, reply_id,
+                       delivery_status, error_reason
                 FROM messages WHERE (from_id=? OR to_id=?)
                   AND to_id NOT IN ('broadcast', '^all', '')
                   AND (channel = 0 OR channel IS NULL) ORDER BY ts DESC LIMIT ?
             """, (my_id, my_id, lim))
         result = [{
             'id': r[0], 'ts': r[1], 'from_id': r[2], 'to_id': r[3], 'text': r[4],
-            'outgoing': r[5], 'hops_away': r[6], 'packet_id': r[7], 'reply_id': r[8]
+            'outgoing': r[5], 'hops_away': r[6], 'packet_id': r[7], 'reply_id': r[8],
+            'delivery_status': r[9], 'error_reason': r[10]
         } for r in cursor.fetchall()]
         return self._json(list(reversed(result)))
     
@@ -1615,6 +1627,59 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return self._json({'ok': True, 'success': True, 'message': 'Cache cleared', 'data': iface.nodes.get(node_id, {})})
         except Exception as e:
             return self._json({'ok': False, 'success': False, 'error': str(e), 'message': f'Ошибка: {str(e)}'})
+
+    def _handle_node_neighbor_info(self):
+        """Принудительно запросить NeighborInfo у выбранного узла."""
+        if self._discovery_busy_response():
+            return
+        try:
+            body = read_json_body(self)
+            node_id = str((body or {}).get('node_id', '')).strip()
+            if not node_id:
+                return self._json({'ok': False, 'error': 'node_id required'}, 400)
+            if not node_id.startswith('!'):
+                node_id = '!' + node_id
+            try:
+                int(node_id[1:], 16)
+            except ValueError:
+                return self._json({'ok': False, 'error': 'invalid node_id'}, 400)
+            key = node_id.lower()
+            now_mono = time.monotonic()
+            with _neighbor_request_lock:
+                last = _neighbor_request_times.get(key)
+                if last is not None:
+                    elapsed = now_mono - last
+                    if elapsed < NEIGHBOR_INFO_COOLDOWN_SECONDS:
+                        retry = max(1, int(NEIGHBOR_INFO_COOLDOWN_SECONDS - elapsed + 0.999))
+                        return self._json({
+                            'ok': False,
+                            'error': f'Повторный запрос NeighborInfo возможен через {retry} с',
+                            'retry_after': retry,
+                        }, 429)
+            with interface_lock:
+                iface = iface_ref[0] if iface_ref else None
+            if not iface or not getattr(iface, 'myInfo', None):
+                return self._json({'ok': False, 'error': 'radio not ready'}, 503)
+            if not node_utils or not hasattr(node_utils, 'send_neighbor_info_request'):
+                return self._json({'ok': False, 'error': 'node_utils unavailable'}, 503)
+            result = node_utils.send_neighbor_info_request(iface, node_id)
+            if not result.get('success'):
+                return self._json({
+                    'ok': False,
+                    'error': result.get('message') or result.get('error') or 'Не удалось отправить запрос',
+                }, 503)
+            with _neighbor_request_lock:
+                _neighbor_request_times[key] = time.monotonic()
+            print(f"[API] 📡 Запрошен NeighborInfo у {node_id} (packet_id={result.get('packet_id')})")
+            return self._json({
+                'ok': True,
+                'node_id': node_id,
+                'packet_id': result.get('packet_id'),
+                'message': f'Запрос NeighborInfo отправлен узлу {node_id}',
+            })
+        except Exception as e:
+            print(f"[API ERROR] node neighbor_info: {e}")
+            return self._json({'ok': False, 'error': str(e)}, 500)
     
     def _handle_mark_read(self):
         length = int(self.headers.get('Content-Length', 0))
@@ -2319,8 +2384,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         remove_from_device = body.get('remove_from_device', True)
         clear_stats = bool(body.get('clear_stats', False))
         force_reset_nodedb = bool(body.get('force_reset_nodedb', False))
+        preserve_favorites = bool(body.get('preserve_favorites', False))
         
-        print(f"[API] node_ids count={len(node_ids)}, remove_from_device={remove_from_device}, clear_stats={clear_stats}, force_reset_nodedb={force_reset_nodedb}")
+        print(f"[API] node_ids count={len(node_ids)}, remove_from_device={remove_from_device}, clear_stats={clear_stats}, force_reset_nodedb={force_reset_nodedb}, preserve_favorites={preserve_favorites}")
         
         if not node_ids:
             return self._json({'ok': False, 'error': 'no node_ids'}, 400)
@@ -2334,12 +2400,43 @@ class ApiHandler(BaseHTTPRequestHandler):
         # --reset-nodedb использовался всегда, даже если снимок узлов устройства
         # временно недоступен/не совпадает (например, во время перезагрузки ноды).
         device_ids, my_id = _get_device_node_snapshot()
-        if remove_from_device and force_reset_nodedb:
+        effective_node_ids = list(node_ids)
+        preserved_favorite_ids = []
+        if preserve_favorites:
+            try:
+                conn = get_db_connection()
+                if conn:
+                    ensure_extra_columns(conn)
+                    placeholders = ','.join('?' * len(node_ids))
+                    rows = conn.cursor().execute(
+                        f"SELECT node_id FROM nodes WHERE favorite=1 AND node_id IN ({placeholders})",
+                        tuple(node_ids),
+                    ).fetchall()
+                    preserved_favorite_ids = [row[0] for row in rows if row and row[0]]
+            except Exception as fav_err:
+                print(f"[API] ⚠️ Не удалось получить избранные узлы: {fav_err}")
+            preserved_set = set(preserved_favorite_ids)
+            effective_node_ids = [nid for nid in effective_node_ids if nid not in preserved_set]
+            if not effective_node_ids:
+                return self._json({
+                    'ok': True,
+                    'deleted_count': 0,
+                    'device_removal_started': False,
+                    'reset_node_db': False,
+                    'reboot_expected': False,
+                    'local_node_kept': False,
+                    'stats_cleared': False,
+                    'preserved_favorites': len(preserved_favorite_ids),
+                    'message': 'Избранные узлы сохранены; других узлов для удаления нет.',
+                    'details': {},
+                })
+        if remove_from_device and force_reset_nodedb and not preserve_favorites:
             reset_node_db = True
             print("[API] ♻️ Принудительный сброс NodeDB (--reset-nodedb) для удаления всех нод")
+        elif remove_from_device and not preserve_favorites:
+            reset_node_db = bool(_should_reset_nodedb(effective_node_ids, device_ids, my_id))
         else:
-            reset_node_db = bool(remove_from_device and _should_reset_nodedb(node_ids, device_ids, my_id))
-        effective_node_ids = list(node_ids)
+            reset_node_db = False
         local_node_kept = False
 
         if reset_node_db:
@@ -2417,8 +2514,11 @@ class ApiHandler(BaseHTTPRequestHandler):
             'reboot_expected': reset_node_db,
             'local_node_kept': local_node_kept,
             'stats_cleared': clear_stats,
+            'preserved_favorites': len(preserved_favorite_ids),
             'message': f'Удалено {db_result["deleted_count"]} узлов из БД.'
         }
+        if preserved_favorite_ids:
+            response['message'] += f' Сохранено избранных узлов: {len(preserved_favorite_ids)}.'
         
         if device_removal_started:
             if reset_node_db and task_id:

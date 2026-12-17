@@ -97,6 +97,8 @@ assert.ok(nodesTableSource.includes('oncontextmenu="showNodeContextMenu'),
 const contextMenuSource = fs.readFileSync(path.join(root, 'context-menu.js'), 'utf8');
 assert.ok(contextMenuSource.includes('Написать'), 'context menu misses message action');
 assert.ok(contextMenuSource.includes('Отправить трейс'), 'context menu misses traceroute action');
+assert.ok(contextMenuSource.includes('Запросить соседей'), 'context menu misses NeighborInfo action');
+assert.ok(contextMenuSource.includes('/api/nodes/neighbor_info'), 'context menu misses NeighborInfo API');
 assert.ok(html.includes('id="private-chat-search"'), 'sidebar misses private chat search input');
 assert.ok(html.includes('onPrivateChatSearch'), 'sidebar search input has no handler');
 const sidebarSource = fs.readFileSync(path.join(root, 'app-sidebar.js'), 'utf8');
@@ -158,6 +160,10 @@ assert.strictEqual(typeof sandbox.toggleDisplayMirror, 'function', 'display mirr
 const wsClientSource = fs.readFileSync(path.join(root, 'websocket_client.js'), 'utf8');
 assert.ok(wsClientSource.includes('display_frame'), 'websocket client misses display_frame handler');
 assert.ok(wsClientSource.includes('log_history'), 'websocket client misses log history handler');
+assert.ok(wsClientSource.includes('syncPendingDeliveryStatuses'),
+  'websocket client misses delivery status re-sync after reconnect');
+assert.ok(wsClientSource.includes('loadMessages()'),
+  'websocket client misses chat reload on reconnect');
 const appMapSource = fs.readFileSync(path.join(root, 'app-map.js'), 'utf8');
 assert.ok(html.includes('Загрузить карту'), 'map tab misses load map button');
 assert.ok(html.includes('loadMapTiles()'), 'map load button has no handler');
@@ -168,6 +174,13 @@ const allScriptsText = scripts.map(name => fs.readFileSync(path.join(root, name)
 const removalHandlers = allScriptsText.match(/function handleDeviceRemovalComplete\s*\(/g) || [];
 assert.strictEqual(removalHandlers.length, 1,
   'handleDeviceRemovalComplete должен быть определён ровно один раз');
+assert.strictEqual(sandbox.deliveryStatusView('ACK').icon, '✅');
+assert.ok(sandbox.deliveryStatusView('ACK').title.includes('Подтверждено получателем'));
+assert.ok(sandbox.deliveryStatusView('IMPLICIT_ACK').title.includes('не подтверждено'));
+assert.strictEqual(sandbox.deliveryStatusView('TIMEOUT').icon, '⏰');
+assert.strictEqual(sandbox.deliveryStatusView('NAK', 'MAX_RETRANSMIT').icon, '❌');
+assert.ok(fs.readFileSync(path.join(root, 'app-message-status.js'), 'utf8').includes('deliveryStatusView'),
+  'message status handler misses deliveryStatusView');
 assert.strictEqual(sandbox.pkiStatusLabel('verified'), '✅ ключ подтверждён');
 assert.strictEqual(sandbox.pkiStatusLabel('changed'), '⚠️ ключ изменился');
 assert.strictEqual(sandbox.pkiStatusLabel('old_firmware'), '⚠️ прошивка < 2.5');

@@ -1036,6 +1036,28 @@ def _send_node_info_request(iface, node_id):
         return {'success': False, 'message': str(e)}
 
 
+def send_neighbor_info_request(iface, node_id):
+    """Ask node_id to send its NeighborInfo back (NEIGHBORINFO_APP + want_response)."""
+    try:
+        from meshtastic.protobuf import mesh_pb2, portnums_pb2
+    except ImportError:
+        return {'success': False, 'message': 'protobuf modules unavailable'}
+    try:
+        normalized = normalize_node_id(node_id)
+        number = int(normalized.lstrip('!'), 16)
+        packet = iface.sendData(
+            mesh_pb2.NeighborInfo(),
+            destinationId=number,
+            portNum=portnums_pb2.PortNum.NEIGHBORINFO_APP,
+            wantResponse=True,
+            wantAck=False,
+        )
+        return {'success': True, 'packet_id': getattr(packet, 'id', None)}
+    except Exception as e:
+        print(f"[NodeUtils] NeighborInfo request to {node_id} failed: {e}")
+        return {'success': False, 'message': str(e)}
+
+
 def request_node_info(node_id, timeout_sec=10):
     with interface_lock:
         iface = iface_ref[0] if iface_ref else None

@@ -6,6 +6,22 @@ let ws = null;
 let wsReconnectTimer = null;
 let wsReconnectAttempts = 0;
 
+// Дополнительная страховка: если событие message_status потеряно при
+// переподключении (или сервер отправил его в момент смены соединения),
+// периодически перечитываем статусы из БД, пока в чате есть ожидающие иконки.
+function syncPendingDeliveryStatuses() {
+    if (typeof isChatPanelVisible === 'function' && !isChatPanelVisible()) return;
+    const icons = document.querySelectorAll('.msg-status');
+    let hasPending = false;
+    icons.forEach(el => {
+        const icon = (el.textContent || '').trim();
+        if (icon === '📤' || icon === '⏳' || icon === '📡') hasPending = true;
+    });
+    if (hasPending && typeof loadMessages === 'function') {
+        loadMessages();
+    }
+}
+
 function updateStatus(connected) {
     if (typeof window.updateWsStatus === 'function') {
         window.updateWsStatus(connected);
@@ -37,6 +53,17 @@ function connectWebSocket() {
             clearTimeout(wsReconnectTimer);
             wsReconnectTimer = null;
         }
+        // ACK/статусы доставки могли прийти, пока WS был отключён
+        // (рефреш страницы, переподключение, краткий обрыв). Событие
+        // message_status в этот момент теряется, поэтому после каждого
+        // (ре)подключения перечитываем сообщения из БД — она источник истины.
+        setTimeout(() => {
+            if (typeof isChatPanelVisible === 'function' && !isChatPanelVisible()) return;
+            if (typeof loadMessages === 'function') {
+                console.log('🔄 WebSocket: ресинхронизация статусов доставки из БД');
+                loadMessages();
+            }
+        }, 300);
     };
 
     ws.onmessage = (event) => {
@@ -492,8 +519,20 @@ function reconnectWebSocket() {
     connectWebSocket();
 }
 
+// Периодическая ресинхронизация статусов доставки из БД (страховка от
+// потерянных WS-событий message_status). Интервал 30с — ACK обычно приходит
+// в течение 1–2 минут, поэтому задержка незаметна пользователю.
+if (!window._deliveryStatusSyncTimer) {
+    window._deliveryStatusSyncTimer = setInterval(() => {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+            syncPendingDeliveryStatuses();
+        }
+    }, 30000);
+}
+
 // Экспортируем функции в глобальную область
 window.connectWebSocket = connectWebSocket;
+window.syncPendingDeliveryStatuses = syncPendingDeliveryStatuses;
 window.sendWebSocketPing = sendWebSocketPing;
 window.getWebSocketStatus = getWebSocketStatus;
 window.reconnectWebSocket = reconnectWebSocket;

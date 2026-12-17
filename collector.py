@@ -1958,6 +1958,24 @@ def onReceive(packet, interface):
                         pass
 
         elif portnum == 'ROUTING_APP' or portnum == 'TRACEROUTE_APP':
+            if portnum == 'ROUTING_APP':
+                routing = decoded.get('routing') or {}
+                request_id = decoded.get('requestId')
+                if request_id in (None, '') and isinstance(routing, dict):
+                    request_id = routing.get('requestId')
+                error_reason = routing.get('errorReason') if isinstance(routing, dict) else None
+                is_trace = isinstance(routing, dict) and 'traceRouteResponse' in routing
+                print(
+                    f"[ROUTING_DEBUG] from={from_id} to={to_id} req={request_id} "
+                    f"err={error_reason} ch={packet.get('channel')} id={packet.get('id')} "
+                    f"trace={is_trace} rx_snr={packet.get('rxSnr')} rx_rssi={packet.get('rxRssi')}"
+                )
+                # ACK/NAK приходят как ROUTING_APP (без traceRouteResponse).
+                if isinstance(routing, dict) and not is_trace:
+                    try:
+                        ack_nak.on_ack_nak(packet)
+                    except Exception as e:
+                        print(f"[ACK/NAK ERROR] routing dispatch: {e}")
             trace_module.process_packet(packet, ts, from_id, to_id, decoded, cur)
 
         else:
@@ -2639,7 +2657,9 @@ def main():
     
     print("✅ ACK/NAK модуль интегрирован")
     
-    pub.subscribe(ack_nak.on_ack_nak, "meshtastic.ack")
+    # ВАЖНО: библиотека Meshtastic не публикует тему "meshtastic.ack";
+    # ACK/NAK приходят как ROUTING_APP и передаются в ack_nak из onReceive().
+    print("✅ ACK/NAK: обработка routing-пакетов подключена в onReceive")
     
     display_mirror.init_display_mirror({
         'notify': ws_module.notify_display_frame,

@@ -6,39 +6,19 @@ function handleMessageStatus(statusData) {
     
     const packetId = statusData.packet_id;
     const status = statusData.status;
-    const error = statusData.error;
+    const error = statusData.error_reason || statusData.error;
     
     const msgElement = document.querySelector(`.msg[data-packet-id="${packetId}"]`);
     if (msgElement) {
         const statusSpan = msgElement.querySelector('.msg-status');
         if (statusSpan) {
-            let statusIcon = '';
-            let statusTitle = '';
-            switch (status) {
-                case 'SENDING':
-                    statusIcon = '⏳';
-                    statusTitle = 'Отправляется...';
-                    break;
-                case 'DELIVERED':
-                    statusIcon = '✅';
-                    statusTitle = 'Доставлено';
-                    break;
-                case 'FAILED':
-                    statusIcon = '❌';
-                    statusTitle = error || 'Ошибка доставки';
-                    break;
-                default:
-                    statusIcon = '📤';
-                    statusTitle = 'Отправлено';
-            }
-            statusSpan.textContent = statusIcon;
-            statusSpan.title = statusTitle;
-            
-            if (status === 'FAILED') {
-                msgElement.classList.add('msg-failed');
-            } else if (status === 'DELIVERED') {
-                msgElement.classList.add('msg-delivered');
-            }
+            const view = typeof deliveryStatusView === 'function'
+                ? deliveryStatusView(status, error)
+                : { icon: '📤', title: 'Отправлено', className: '' };
+            statusSpan.textContent = view.icon;
+            statusSpan.title = view.title;
+            msgElement.classList.remove('msg-failed', 'msg-delivered');
+            if (view.className) msgElement.classList.add(view.className);
         }
     }
 }

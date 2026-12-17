@@ -178,26 +178,10 @@ async function loadMessages() {
             let statusHtml = '';
             if (out) {
                 const status = m.delivery_status || 'SENT';
-                let statusIcon = '';
-                let statusTitle = '';
-                switch (status) {
-                    case 'SENDING':
-                        statusIcon = '⏳';
-                        statusTitle = 'Отправляется...';
-                        break;
-                    case 'DELIVERED':
-                        statusIcon = '✅';
-                        statusTitle = 'Доставлено';
-                        break;
-                    case 'FAILED':
-                        statusIcon = '❌';
-                        statusTitle = m.error_reason || 'Ошибка доставки';
-                        break;
-                    default:
-                        statusIcon = '📤';
-                        statusTitle = 'Отправлено';
-                }
-                statusHtml = `<span class="msg-status" title="${escapeHtml(statusTitle)}" data-packet-id="${m.packet_id || ''}">${statusIcon}</span>`;
+                const view = typeof deliveryStatusView === 'function'
+                    ? deliveryStatusView(status, m.error_reason)
+                    : { icon: '📤', title: 'Отправлено', className: '' };
+                statusHtml = `<span class="msg-status" title="${escapeHtml(view.title)}" data-packet-id="${m.packet_id || ''}">${view.icon}</span>`;
             }
             
             let quoteHtml = getReplyQuoteHtml(m.reply_id);

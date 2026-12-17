@@ -110,7 +110,7 @@ function handleDeviceRemovalComplete(data) {
     }
 }
 
-async function deleteSelectedNodes(removeFromDevice = true, skipConfirm = false, suppressCompletionDialog = false, clearStats = false, forceResetNodeDb = false) {
+async function deleteSelectedNodes(removeFromDevice = true, skipConfirm = false, suppressCompletionDialog = false, clearStats = false, forceResetNodeDb = false, preserveFavorites = false) {
     const count = selectedNodes.size;
     if (count === 0) return;
 
@@ -167,7 +167,8 @@ async function deleteSelectedNodes(removeFromDevice = true, skipConfirm = false,
                 node_ids: nodesToDelete,
                 remove_from_device: removeFromDevice,
                 clear_stats: clearStats,
-                force_reset_nodedb: forceResetNodeDb
+                force_reset_nodedb: forceResetNodeDb,
+                preserve_favorites: preserveFavorites
             })
         });
         
@@ -201,6 +202,9 @@ async function deleteSelectedNodes(removeFromDevice = true, skipConfirm = false,
             }
             if (result.stats_cleared) {
                 messageText += `\n\n🧹 Статистика очищена.`;
+            }
+            if (result.preserved_favorites) {
+                messageText += `\n\n⭐ Сохранено избранных узлов: ${result.preserved_favorites}.`;
             }
             
             await showConfirmDialog({
@@ -365,6 +369,68 @@ async function confirmDeleteAllNodes() {
     for (const node of nodesToDelete) {
         selectedNodes.add(node.id);
     }
+
+    const restoreSelection = () => {
+        selectedNodes.clear();
+        for (const id of previousSelection) {
+            selectedNodes.add(id);
+        }
+        updateBatchActions();
+    };
+
+    const favorites = nodesToDelete.filter(n => !!n.favorite);
+    if (favorites.length && typeof showChoiceDialog === 'function') {
+        const favoriteNames = favorites.slice(0, 10).map(n => {
+            const shortName = n.shortName || (n.id ? n.id.slice(-4) : '????');
+            return `${n.longName || n.id} (${shortName})`;
+        });
+        if (favorites.length > 10) favoriteNames.push(`... и ещё ${favorites.length - 10}`);
+        const favChoice = await showChoiceDialog({
+            type: 'warning',
+            title: 'Удаление всех узлов — избранные',
+            warning: `⭐ Найдены избранные узлы: ${favorites.length}`,
+            message: `Удалить все узлы (${nodesToDelete.length} шт.), кроме вашей ноды? Выберите, что сделать с избранными узлами:`,
+            details: `Избранные узлы:\n  • ${favoriteNames.join('\n  • ')}\n\n` +
+                '⭐ Сохранить избранные — избранные узлы останутся в базе и на устройстве, остальные будут удалены.\n' +
+                '🗑️ Удалить избранные — будут удалены все узлы, включая избранные (сброс NodeDB).',
+            choices: [
+                { value: 'save', label: '⭐ Сохранить избранные', className: 'modal-btn-primary' },
+                { value: 'delete', label: '🗑️ Удалить избранные', className: 'modal-btn-danger' },
+                { value: 'cancel', label: 'Отмена', className: 'modal-btn-cancel' },
+            ],
+            cancelValue: 'cancel',
+        });
+        if (!favChoice || favChoice === 'cancel') {
+            restoreSelection();
+            return;
+        }
+        if (favChoice === 'save') {
+            const favoriteIds = new Set(favorites.map(n => n.id));
+            const nodesToDeleteWithoutFavorites = nodesToDelete.filter(n => !favoriteIds.has(n.id));
+            if (nodesToDeleteWithoutFavorites.length === 0) {
+                selectedNodes.clear();
+                updateBatchActions();
+                await showConfirmDialog({
+                    type: 'warning',
+                    title: 'Удаление всех узлов',
+                    warning: '',
+                    message: 'Кроме избранных узлов, других узлов для удаления нет. Избранные узлы сохранены.',
+                    confirmText: 'OK',
+                    cancelText: ''
+                });
+                return;
+            }
+            selectedNodes.clear();
+            for (const node of nodesToDeleteWithoutFavorites) {
+                selectedNodes.add(node.id);
+            }
+            await deleteSelectedNodes(true, true, true, true, false, true);
+            return;
+        }
+        // Удалить все, включая избранные (с прежним сбросом NodeDB).
+        await deleteSelectedNodes(true, true, true, true, true, false);
+        return;
+    }
     
     const choice = await showConfirmDialog({
         type: 'danger',
@@ -377,15 +443,11 @@ async function confirmDeleteAllNodes() {
     });
     
     if (!choice) {
-        selectedNodes.clear();
-        for (const id of previousSelection) {
-            selectedNodes.add(id);
-        }
-        updateBatchActions();
+        restoreSelection();
         return;
     }
     
-    await deleteSelectedNodes(true, true, true, true, true);
+    await deleteSelectedNodes(true, true, true, true, true, false);
 }
 
 function addBatchActionButtons() {

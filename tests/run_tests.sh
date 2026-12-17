@@ -40,6 +40,10 @@ echo "== Тесты зеркала экрана =="
 "$PY" tests/test_display_mirror.py
 echo "== Тесты сканирования MESH =="
 "$PY" tests/test_discovery.py
+echo "== Тесты запроса NeighborInfo =="
+"$PY" tests/test_neighbor_info_request.py
+echo "== Тесты ACK/NAK (ROUTING_APP) =="
+"$PY" tests/test_ack_routing.py
 echo "== Тесты игнорирования служебных узлов =="
 "$PY" tests/test_service_node_ignore.py
 echo "== Тесты LoRaConfig =="

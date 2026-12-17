@@ -525,7 +525,8 @@ class Handler(BaseHTTPRequestHandler):
             conn = db_connect()
             conn.row_factory = sqlite3.Row
             rows = conn.execute("""
-                SELECT id, ts, from_id, to_id, text, outgoing, hops_away, channel, packet_id, reply_id
+                SELECT id, ts, from_id, to_id, text, outgoing, hops_away, channel, packet_id, reply_id,
+                       delivery_status, error_reason
                 FROM messages WHERE channel = ? ORDER BY ts DESC LIMIT ?
             """, (int(channel), lim)).fetchall()
             conn.close()
@@ -537,7 +538,8 @@ class Handler(BaseHTTPRequestHandler):
             conn = db_connect()
             conn.row_factory = sqlite3.Row
             rows = conn.execute("""
-                SELECT id, ts, from_id, to_id, text, outgoing, hops_away, packet_id, reply_id
+                SELECT id, ts, from_id, to_id, text, outgoing, hops_away, packet_id, reply_id,
+                       delivery_status, error_reason
                 FROM messages WHERE (to_id IN ('broadcast', '^all', '') OR to_id IS NULL)
                   AND (channel = 0 OR channel IS NULL) ORDER BY ts DESC LIMIT ?
             """, (lim,)).fetchall()
@@ -556,13 +558,15 @@ class Handler(BaseHTTPRequestHandler):
             my_id = my_id_row[0] if my_id_row else None
             if dest:
                 rows = conn.execute("""
-                    SELECT id, ts, from_id, to_id, text, outgoing, hops_away, packet_id, reply_id
+                    SELECT id, ts, from_id, to_id, text, outgoing, hops_away, packet_id, reply_id,
+                           delivery_status, error_reason
                     FROM messages WHERE ((from_id=? AND to_id=?) OR (from_id=? AND to_id=?))
                       AND (channel = 0 OR channel IS NULL) ORDER BY ts DESC LIMIT ?
                 """, (my_id, dest, dest, my_id, lim)).fetchall()
             else:
                 rows = conn.execute("""
-                    SELECT id, ts, from_id, to_id, text, outgoing, hops_away, packet_id, reply_id
+                    SELECT id, ts, from_id, to_id, text, outgoing, hops_away, packet_id, reply_id,
+                           delivery_status, error_reason
                     FROM messages WHERE (from_id=? OR to_id=?)
                       AND to_id NOT IN ('broadcast', '^all', '')
                       AND (channel = 0 OR channel IS NULL) ORDER BY ts DESC LIMIT ?
@@ -995,8 +999,9 @@ class Handler(BaseHTTPRequestHandler):
             remove_from_device = body.get('remove_from_device', True)
             clear_stats = bool(body.get('clear_stats', False))
             force_reset_nodedb = bool(body.get('force_reset_nodedb', False))
+            preserve_favorites = bool(body.get('preserve_favorites', False))
             
-            print(f"[DASH] 🗑️ Удаление {len(node_ids)} узлов, remove_from_device={remove_from_device}, clear_stats={clear_stats}, force_reset_nodedb={force_reset_nodedb}")
+            print(f"[DASH] 🗑️ Удаление {len(node_ids)} узлов, remove_from_device={remove_from_device}, clear_stats={clear_stats}, force_reset_nodedb={force_reset_nodedb}, preserve_favorites={preserve_favorites}")
             
             if not node_ids:
                 self._json({'ok': False, 'error': 'no node_ids'}, 400)
@@ -1019,6 +1024,7 @@ class Handler(BaseHTTPRequestHandler):
                                      'remove_from_device': remove_from_device,
                                      'clear_stats': clear_stats,
                                      'force_reset_nodedb': force_reset_nodedb,
+                                     'preserve_favorites': preserve_favorites,
                                  }).encode(),
                                  method='POST')
                     req.add_header('Content-Type', 'application/json')
@@ -1052,6 +1058,7 @@ class Handler(BaseHTTPRequestHandler):
                     'reboot_expected': any(r.get('reboot_expected', False) for r in all_results),
                     'local_node_kept': any(r.get('local_node_kept', False) for r in all_results),
                     'stats_cleared': any(r.get('stats_cleared', False) for r in all_results),
+                    'preserved_favorites': sum(int(r.get('preserved_favorites') or 0) for r in all_results),
                     'message': f'Удалено {total_deleted} узлов из БД. ' + 
                                ('Удаление с устройства запущено в фоне.' if remove_from_device else '')
                 }
@@ -1213,7 +1220,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith('/api/firmware/backup'):
             return self._proxy_json(self.path, method='POST', timeout=90)
 
-        if (self.path in ('/api/chat_notifications', '/api/nodes/flag')
+        if (self.path in ('/api/chat_notifications', '/api/nodes/flag', '/api/nodes/neighbor_info')
                 or self.path.startswith('/api/updater/')
                 or self.path.startswith('/api/firmware/')
                 or self.path.startswith('/api/display/')

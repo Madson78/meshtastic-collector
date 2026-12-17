@@ -37,6 +37,7 @@ _ack_stats = {
     'timeouts': 0,
     'stale_cleaned': 0,      # Новая статистика: очищено устаревших записей
     'rejected_full': 0,      # Новая статистика: отклонено из-за переполнения
+    'unmatched_acks': 0,     # ACK на пакеты, отправленные не через интерфейс
     'pending': 0
 }
 _stats_lock = threading.Lock()
@@ -335,17 +336,30 @@ def on_ack_nak(packet: Dict[str, Any]) -> None:
     Вызывается при получении подтверждения или ошибки доставки.
     """
     try:
-        decoded = packet.get('decoded', {})
-        routing = decoded.get('routing', {})
-        request_id = routing.get('requestId')
+        decoded = packet.get('decoded', {}) or {}
+        routing = decoded.get('routing', {}) or {}
+        # requestId лежит в Data.requestId; в старых вариантах встречается и в routing.
+        request_id = decoded.get('requestId')
+        if request_id in (None, ''):
+            request_id = routing.get('requestId')
         
         if not request_id:
             return
         
-        # Атомно забираем запись: таймаут не должен обработать её параллельно
-        ack_data = unregister_pending_ack(request_id)
-        if not ack_data:
-            print(
+        # Проверяем наличие pending до определения статуса.
+        if get_pending_ack(request_id) is None:
+            # ACK на пакеты, отправленные не через этот интерфейс (например,
+            # ретрансляцию другого клиента) — штатная ситуация, не ошибка.
+            # В обычном логе оставляем только короткую метку со счётчиком.
+            with _stats_lock:
+                _ack_stats['unmatched_acks'] += 1
+                unmatched = _ack_stats['unmatched_acks']
+            if unmatched <= 3 or unmatched % 100 == 0:
+                print(f"[ACK2.8] ACK без pending (всего: {unmatched}): request_id={request_id} "
+                      f"error_reason={routing.get('errorReason')} "
+                      f"from={_format_node_ref(packet.get('fromId') or packet.get('from'), packet.get('from'))} "
+                      f"to={_format_node_ref(packet.get('toId') or packet.get('to'), packet.get('to'))}")
+            debug_print(
                 "[ACK2.8] "
                 + _safe_json_for_log({
                     'event': 'unknown_request_id',
@@ -378,7 +392,10 @@ def on_ack_nak(packet: Dict[str, Any]) -> None:
         else:
             my_num = my_id if isinstance(my_id, int) else 0
         
-        if error_reason == 'NONE':
+        # В protobuf Routing.Error значение NONE (0) может отсутствовать в
+        # MessageToDict — это тоже успешный ACK.
+        is_ack = error_reason in (None, '', 'NONE')
+        if is_ack:
             if from_node == my_num or from_node == 0:
                 status = 'IMPLICIT_ACK'
                 status_text = '✅ ИМПЛИЦИТНЫЙ ACK'
@@ -394,6 +411,19 @@ def on_ack_nak(packet: Dict[str, Any]) -> None:
             status_text = f'❌ NAK: {error_reason}'
             with _stats_lock:
                 _ack_stats['naks_received'] += 1
+
+        # IMPLICIT_ACK — только "отправлено в сеть, получателем не подтверждено".
+        # Оставляем pending, чтобы поздний реальный ACK мог обновить статус до ACK.
+        with _pending_lock:
+            if request_id not in _pending_acks:
+                print(f"[ACK2.8] request_id={request_id} уже снят с ожидания (таймаут)")
+                return
+            ack_data = dict(_pending_acks[request_id])
+            if status == 'IMPLICIT_ACK':
+                _pending_acks[request_id]['implicit_ack'] = True
+                _pending_acks[request_id]['implicit_ack_at'] = time.time()
+            else:
+                _pending_acks.pop(request_id, None)
 
         # Диагностика 2.8: логируем факты без изменения поведения.
         print(
@@ -427,9 +457,11 @@ def on_ack_nak(packet: Dict[str, Any]) -> None:
         )
         
         # Сохраняем в таблицу message_acks
-        node_id = str(from_node) if from_node else None
-        if node_id and not node_id.startswith('!'):
-            node_id = f"!{node_id:08x}" if isinstance(from_node, int) else node_id
+        if from_node:
+            node_id = f"!{int(from_node) & 0xFFFFFFFF:08x}"
+        else:
+            raw_node = packet.get('fromId')
+            node_id = str(raw_node) if raw_node else None
         
         save_ack_to_db(
             packet_id=ack_data.get('packet_id'),
@@ -501,14 +533,29 @@ def check_timeout_pending_acks() -> int:
     
     for request_id, ack_data in pending_copy:
         registered_at = ack_data.get('registered_at', 0)
-        if now_time - registered_at > timeout_seconds:
+        is_implicit = bool(ack_data.get('implicit_ack'))
+        limit = MAX_PENDING_LIFETIME if is_implicit else timeout_seconds
+        if now_time - registered_at > limit:
             # Таймаут!
             with _pending_lock:
                 # Проверяем ещё раз, не был ли уже удалён
                 if request_id not in _pending_acks:
                     continue
+                current = _pending_acks.get(request_id) or {}
+                is_implicit = bool(current.get('implicit_ack'))
+                if is_implicit and now_time - registered_at <= MAX_PENDING_LIFETIME:
+                    continue
                 removed = _pending_acks.pop(request_id, None)
-            
+            if not removed:
+                continue
+            if is_implicit:
+                # Уже есть IMPLICIT_ACK («отправлено в сеть»). Не превращаем
+                # в ошибку TIMEOUT — просто снимаем ожидание получателя.
+                with _stats_lock:
+                    _ack_stats['pending'] = len(_pending_acks)
+                print(f"[{now()}] 📡 ACK получателя не пришёл для пакета {removed.get('packet_id')} -> {removed.get('dest')} "
+                      f"(оставлен статус IMPLICIT_ACK)")
+                continue
             if removed:
                 # Обновляем статус в БД
                 update_message_status_in_db(
@@ -568,6 +615,10 @@ def clean_stale_pending_acks() -> int:
             removed = _pending_acks.pop(request_id, None)
             if removed:
                 stale_processed += 1
+                if removed.get('implicit_ack'):
+                    # Статус IMPLICIT_ACK уже сохранён; не перетираем его STALE.
+                    print(f"[{now()}] 🧹 ОЧИСТКА STALE: IMPLICIT_ACK пакета {removed.get('packet_id')} -> {removed.get('dest')}")
+                    continue
                 
                 # Логируем очистку
                 print(f"[{now()}] 🧹 ОЧИСТКА STALE: пакет {removed.get('packet_id')} -> {removed.get('dest')} "
@@ -706,6 +757,7 @@ def reset_stats() -> None:
             'timeouts': 0,
             'stale_cleaned': 0,
             'rejected_full': 0,
+            'unmatched_acks': 0,
             'pending': 0
         })
     debug_print("📊 Статистика ACK/NAK сброшена")

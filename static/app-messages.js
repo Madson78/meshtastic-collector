@@ -217,26 +217,10 @@ function appendMessageToChat(message) {
     let statusHtml = '';
     if (isOutgoing) {
         const status = message.delivery_status || 'SENT';
-        let statusIcon = '';
-        let statusTitle = '';
-        switch (status) {
-            case 'SENDING':
-                statusIcon = '⏳';
-                statusTitle = 'Отправляется...';
-                break;
-            case 'DELIVERED':
-                statusIcon = '✅';
-                statusTitle = 'Доставлено';
-                break;
-            case 'FAILED':
-                statusIcon = '❌';
-                statusTitle = message.error_reason || 'Ошибка доставки';
-                break;
-            default:
-                statusIcon = '📤';
-                statusTitle = 'Отправлено';
-        }
-        statusHtml = `<span class="msg-status" title="${escapeHtml(statusTitle)}" data-packet-id="${message.packet_id || ''}">${statusIcon}</span>`;
+        const view = typeof deliveryStatusView === 'function'
+            ? deliveryStatusView(status, message.error_reason)
+            : { icon: '📤', title: 'Отправлено', className: '' };
+        statusHtml = `<span class="msg-status" title="${escapeHtml(view.title)}" data-packet-id="${message.packet_id || ''}">${view.icon}</span>`;
     }
     
     if (message.packet_id) {

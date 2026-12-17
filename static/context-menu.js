@@ -47,6 +47,42 @@ function openChatWithNode(nodeId) {
     }
 }
 
+async function requestNodeNeighborInfo(nodeId) {
+    if (!nodeId) return null;
+    try {
+        const response = await fetch('/api/nodes/neighbor_info', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            cache: 'no-store',
+            body: JSON.stringify({ node_id: nodeId }),
+        });
+        let data = {};
+        try { data = await response.json(); } catch (e) {}
+        if (!response.ok || !data.ok) {
+            throw new Error(data.error || `HTTP ${response.status}`);
+        }
+        if (typeof showToast === 'function') {
+            showToast({
+                title: '📡 NeighborInfo',
+                message: data.message || `Запрос отправлен узлу ${nodeId}`,
+                type: 'success',
+                duration: 4000,
+            });
+        }
+        return data;
+    } catch (e) {
+        if (typeof showToast === 'function') {
+            showToast({
+                title: '📡 NeighborInfo',
+                message: e.message || 'Не удалось отправить запрос',
+                type: 'danger',
+                duration: 5000,
+            });
+        }
+        return null;
+    }
+}
+
 function showNodeContextMenu(event, nodeId) {
     event.preventDefault();
     event.stopPropagation();
@@ -58,6 +94,7 @@ function showNodeContextMenu(event, nodeId) {
     menu.innerHTML = `
         <div class="context-menu-item" data-action="message">✉️ Написать</div>
         <div class="context-menu-item" data-action="traceroute">📡 Отправить трейс</div>
+        <div class="context-menu-item" data-action="neighborinfo">📡 Запросить соседей</div>
     `;
 
     menu.addEventListener('click', e => {
@@ -69,6 +106,8 @@ function showNodeContextMenu(event, nodeId) {
             openChatWithNode(nodeId);
         } else if (item.dataset.action === 'traceroute') {
             if (typeof sendTracerouteTo === 'function') sendTracerouteTo(nodeId);
+        } else if (item.dataset.action === 'neighborinfo') {
+            if (typeof requestNodeNeighborInfo === 'function') requestNodeNeighborInfo(nodeId);
         }
     });
     menu.addEventListener('contextmenu', e => e.preventDefault());
@@ -101,3 +140,4 @@ document.addEventListener('scroll', closeNodeContextMenu, true);
 
 window.showNodeContextMenu = showNodeContextMenu;
 window.openChatWithNode = openChatWithNode;
+window.requestNodeNeighborInfo = requestNodeNeighborInfo;

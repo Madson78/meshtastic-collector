@@ -162,6 +162,77 @@ class ClearStatsOnDeleteTests(unittest.TestCase):
         self.assertEqual(result['details']['packets'], 3)
         self.assertEqual(result['details']['telemetry'], 4)
 
+    def test_preserve_favorites_keeps_favorite_nodes_and_disables_reset(self):
+        second_id = '!bbbbbbbb'
+        self.conn.execute(
+            "INSERT INTO nodes (node_id, long_name, short_name) VALUES (?, 'Second', 'SEC')",
+            (second_id,),
+        )
+        self.conn.execute("UPDATE nodes SET favorite=1 WHERE node_id=?", (OTHER_ID,))
+        self.conn.commit()
+
+        old_snapshot = api._get_device_node_snapshot
+        old_start_reset = api._start_node_db_reset
+        old_start_async = api._start_async_removal
+        old_sync = api._sync_remove_from_device
+        old_iface_ref = api.iface_ref
+        old_lock = api.interface_lock
+        reset_calls = []
+        async_calls = []
+        sync_calls = []
+        api._get_device_node_snapshot = lambda: ({'!local', OTHER_ID, second_id}, '!local')
+        api._start_node_db_reset = lambda task_id, ids: reset_calls.append((task_id, list(ids)))
+        api._start_async_removal = lambda task_id, ids: async_calls.append((task_id, list(ids)))
+        api._sync_remove_from_device = lambda ids: (sync_calls.append(list(ids)) or {i: {'success': True} for i in ids})
+        api.iface_ref = []
+        api.interface_lock = threading.Lock()
+
+        class Handler(api.ApiHandler):
+            def __init__(self, path, body=None):
+                self.path = path
+                raw = json.dumps(body or {}).encode()
+                self.headers = {'Content-Length': str(len(raw))}
+                self.rfile = io.BytesIO(raw)
+                self.result = None
+
+            def _json(self, data, code=200):
+                self.result = (data, code)
+                return data
+
+        try:
+            h = Handler('/api/nodes/delete', {
+                'node_ids': [OTHER_ID, second_id],
+                'remove_from_device': True,
+                'clear_stats': True,
+                'force_reset_nodedb': True,
+                'preserve_favorites': True,
+            })
+            h._handle_nodes_delete()
+            data, code = h.result
+        finally:
+            api._get_device_node_snapshot = old_snapshot
+            api._start_node_db_reset = old_start_reset
+            api._start_async_removal = old_start_async
+            api._sync_remove_from_device = old_sync
+            api.iface_ref = old_iface_ref
+            api.interface_lock = old_lock
+
+        self.assertEqual(code, 200)
+        self.assertTrue(data['ok'])
+        self.assertFalse(data['reset_node_db'], 'при сохранении избранных NodeDB не должен сбрасываться')
+        self.assertEqual(data['preserved_favorites'], 1)
+        self.assertEqual(reset_calls, [])
+        # Избранный узел остался в БД, не-избранный удалён.
+        remaining = {r[0] for r in self.conn.execute("SELECT node_id FROM nodes").fetchall()}
+        self.assertIn(OTHER_ID, remaining)
+        self.assertIn(MY_ID, remaining)
+        self.assertNotIn(second_id, remaining)
+        # С устройства удаляется только не-избранный узел.
+        self.assertTrue(data['device_removal_started'])
+        self.assertEqual(sync_calls, [[second_id]])
+        self.assertEqual(async_calls, [])
+        self.assertEqual(set((data.get('device_results') or {}).keys()), {second_id})
+
     def test_force_reset_nodedb_used_even_without_device_snapshot(self):
         calls = []
         old_snapshot = api._get_device_node_snapshot

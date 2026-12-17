@@ -107,3 +107,32 @@ function makeSandbox() {
         console.log('DELETE ALL DIALOG OK');
     }).catch(e => { console.error(e); process.exit(1); });
 }
+
+// 4. При наличии избранных узлов спрашиваем: сохранить или удалить избранные.
+{
+    const { sandbox } = makeSandbox();
+    let choiceOptions = null;
+    let deleteArgs = null;
+    let deleteSelection = null;
+    sandbox.allNodes = [
+        { id: '!me' },
+        { id: '!fav', favorite: true, longName: 'Fav Node', shortName: 'FV' },
+        { id: '!other', favorite: false, longName: 'Other Node', shortName: 'OT' },
+    ];
+    sandbox.showChoiceDialog = (opts) => { choiceOptions = opts; return Promise.resolve('save'); };
+    sandbox.deleteSelectedNodes = (...args) => {
+        deleteArgs = args;
+        deleteSelection = Array.from(sandbox.selectedNodes);
+        return Promise.resolve();
+    };
+    sandbox.confirmDeleteAllNodes().then(() => {
+        assert.ok(choiceOptions, 'должен показаться выбор сохранения/удаления избранных');
+        assert.ok(choiceOptions.choices.some(c => c.value === 'save'));
+        assert.ok(choiceOptions.choices.some(c => c.value === 'delete'));
+        assert.ok(choiceOptions.details.includes('Fav Node'));
+        assert.deepStrictEqual(deleteSelection, ['!other'], 'при сохранении избранный узел не должен удаляться');
+        assert.strictEqual(deleteArgs[4], false, 'force_reset_nodedb должен быть выключен при сохранении избранных');
+        assert.strictEqual(deleteArgs[5], true, 'preserve_favorites должен быть включён');
+        console.log('DELETE ALL FAVORITES DIALOG OK');
+    }).catch(e => { console.error(e); process.exit(1); });
+}

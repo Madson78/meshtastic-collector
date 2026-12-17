@@ -1,5 +1,66 @@
 // ==================== Модальное окно подтверждения ====================
 // ==================== МОДАЛЬНОЕ ОКНО ====================
+function showChoiceDialog(options) {
+    return new Promise((resolve) => {
+        const overlay = document.createElement('div');
+        overlay.className = 'modal-overlay';
+        const container = document.createElement('div');
+        container.className = 'modal-container';
+
+        const type = options.type || 'warning';
+        const iconHtml = type === 'danger' ? '⚠️' : (type === 'success' ? '✅' : '⚡');
+        const choices = Array.isArray(options.choices) ? options.choices : [];
+        const buttonsHtml = choices.map((choice, index) => {
+            const cls = choice.className || 'modal-btn modal-btn-secondary';
+            const value = escapeHtml(choice.value == null ? '' : String(choice.value));
+            return `<button class="modal-btn ${cls}" data-choice-index="${index}" data-choice-value="${value}">${escapeHtml(choice.label || '')}</button>`;
+        }).join('');
+
+        container.innerHTML = `
+            <div class="modal-header">
+                <h3>
+                    <span class="modal-icon">${iconHtml}</span>
+                    <span>${escapeHtml(options.title || 'Подтверждение')}</span>
+                </h3>
+            </div>
+            <div class="modal-body">
+                ${options.warning ? `<div class="modal-warning">${escapeHtml(options.warning)}</div>` : ''}
+                <div class="modal-message">${escapeHtml(options.message || '')}</div>
+                ${options.chatName ? `<div class="modal-chat-name">${escapeHtml(options.chatName)}</div>` : ''}
+                ${options.details ? `<div class="modal-details" style="white-space: pre-wrap;">${escapeHtml(options.details)}</div>` : ''}
+            </div>
+            <div class="modal-footer">
+                ${buttonsHtml}
+            </div>
+        `;
+        overlay.appendChild(container);
+        document.body.appendChild(overlay);
+
+        const close = (result) => {
+            document.removeEventListener('keydown', onEsc);
+            overlay.remove();
+            resolve(result);
+        };
+        const buttons = container.querySelectorAll('[data-choice-index]');
+        buttons.forEach(btn => {
+            btn.onclick = () => {
+                const idx = Number(btn.getAttribute('data-choice-index'));
+                const choice = choices[idx];
+                close(choice ? choice.value : null);
+            };
+        });
+        overlay.onclick = (e) => {
+            if (e.target === overlay) close(options.cancelValue != null ? options.cancelValue : null);
+        };
+        const onEsc = (e) => {
+            if (e.key === 'Escape') {
+                close(options.cancelValue != null ? options.cancelValue : null);
+            }
+        };
+        document.addEventListener('keydown', onEsc);
+    });
+}
+
 function showConfirmDialog(options) {
     return new Promise((resolve) => {
         const overlay = document.createElement('div');
