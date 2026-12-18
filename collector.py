@@ -481,7 +481,16 @@ openweather_api_key =
     return config
 
 
+def ensure_runtime_dirs():
+    """Создаёт рабочие каталоги проекта, если их ещё нет."""
+    for name in ('logs', 'weather', 'map_tiles', 'firmware'):
+        path = os.path.join(BASE_DIR, name)
+        os.makedirs(path, exist_ok=True)
+    return [os.path.join(BASE_DIR, n) for n in ('logs', 'weather', 'map_tiles', 'firmware')]
+
+
 config = load_config()
+ensure_runtime_dirs()
 
 MODE = config['mode']
 USB_PORT = config['usb_port']
