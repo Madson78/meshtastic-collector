@@ -145,7 +145,7 @@ def _format_weather_message(payload: Dict[str, Any], cached: bool = False) -> st
             ts = ''
     parts = [f"🌤 Погода {WEATHER_CITY_LABEL}"]
     if temp is not None:
-        line = f"{round(float(temp))}°C"
+        line = f"Температура {round(float(temp))}°C"
         if feels is not None:
             line += f", ощ. {round(float(feels))}°C"
         parts.append(line)
@@ -153,7 +153,7 @@ def _format_weather_message(payload: Dict[str, Any], cached: bool = False) -> st
         parts.append(str(desc)[:40])
     tail = []
     if hum is not None:
-        tail.append(f"вл. {int(hum)}%")
+        tail.append(f"Влажность {int(hum)}%")
     if wind_speed is not None:
         tail.append(f"ветер {round(float(wind_speed))} м/с")
     if tail:
