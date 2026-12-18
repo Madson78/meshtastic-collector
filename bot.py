@@ -28,6 +28,11 @@ BOT_CONFIG_FILE = os.path.join(BASE_DIR, "bot_config.json")
 BOT_STATE_FILE = os.path.join(BASE_DIR, "bot_state.json")
 DB_PATH = app_config.get_db_path()
 API_URL = "http://127.0.0.1:8765"
+WEATHER_CACHE_DIR = os.path.join(BASE_DIR, "weather")
+WEATHER_CACHE_FILE = os.path.join(WEATHER_CACHE_DIR, "sochi.json")
+WEATHER_CACHE_TTL = 70 * 60  # 1 час 10 минут
+WEATHER_CITY = "Sochi,RU"
+WEATHER_CITY_LABEL = "Сочи"
 
 DEBUG = True
 MAX_RETRIES = 3
@@ -61,6 +66,136 @@ def truncate_message_utf8(text: str, max_bytes: int = 200) -> str:
     budget = max(0, max_bytes - len(ellipsis.encode('utf-8')))
     return data[:budget].decode('utf-8', 'ignore') + ellipsis
 
+def _load_weather_cache() -> Optional[Dict[str, Any]]:
+    try:
+        if not os.path.exists(WEATHER_CACHE_FILE):
+            return None
+        with open(WEATHER_CACHE_FILE, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return None
+        return data
+    except Exception as e:
+        debug_print(f"weather cache read error: {e}")
+        return None
+
+
+def _save_weather_cache(payload: Dict[str, Any]) -> None:
+    try:
+        os.makedirs(WEATHER_CACHE_DIR, exist_ok=True)
+        tmp = WEATHER_CACHE_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, WEATHER_CACHE_FILE)
+    except Exception as e:
+        debug_print(f"weather cache write error: {e}")
+
+
+def _weather_code_desc(code: Any) -> str:
+    try:
+        code = int(code)
+    except Exception:
+        return 'нет данных'
+    mapping = {
+        0: 'ясно',
+        1: 'преим. ясно',
+        2: 'переменная облачность',
+        3: 'пасмурно',
+        45: 'туман',
+        48: 'изморозь',
+        51: 'морось слабая',
+        53: 'морось',
+        55: 'морось сильная',
+        56: 'ледяная морось',
+        57: 'ледяная морось',
+        61: 'дождь слабый',
+        63: 'дождь',
+        65: 'дождь сильный',
+        66: 'ледяной дождь',
+        67: 'ледяной дождь',
+        71: 'снег слабый',
+        73: 'снег',
+        75: 'снег сильный',
+        77: 'снежная крупа',
+        80: 'ливень слабый',
+        81: 'ливень',
+        82: 'ливень сильный',
+        85: 'снегопад',
+        86: 'сильный снегопад',
+        95: 'гроза',
+        96: 'гроза с градом',
+        99: 'гроза с градом',
+    }
+    return mapping.get(code, f'код {code}')
+
+
+def _format_weather_message(payload: Dict[str, Any], cached: bool = False) -> str:
+    current = payload.get('current') or {}
+    temp = current.get('temperature_2m')
+    feels = current.get('apparent_temperature')
+    hum = current.get('relative_humidity_2m')
+    wind_speed = current.get('wind_speed_10m')
+    desc = _weather_code_desc(current.get('weather_code'))
+    fetched_at = payload.get('_fetched_at') or ''
+    ts = ''
+    if fetched_at:
+        try:
+            ts = datetime.fromtimestamp(float(fetched_at)).strftime('%H.%M')
+        except Exception:
+            ts = ''
+    parts = [f"🌤 Погода {WEATHER_CITY_LABEL}"]
+    if temp is not None:
+        line = f"{round(float(temp))}°C"
+        if feels is not None:
+            line += f", ощ. {round(float(feels))}°C"
+        parts.append(line)
+    if desc:
+        parts.append(str(desc)[:40])
+    tail = []
+    if hum is not None:
+        tail.append(f"вл. {int(hum)}%")
+    if wind_speed is not None:
+        tail.append(f"ветер {round(float(wind_speed))} м/с")
+    if tail:
+        parts.append(", ".join(tail))
+    if ts:
+        parts.append(("кэш " if cached else "обн. ") + ts)
+    return truncate_message_utf8("\n".join(parts), 200)
+
+
+def get_weather_sochi() -> str:
+    """Погода для Сочи с кэшем в weather/ (обновление раз в 70 минут)."""
+    cache = _load_weather_cache() or {}
+    now_ts = time.time()
+    fetched_at = float(cache.get('_fetched_at') or 0)
+    if cache and fetched_at and (now_ts - fetched_at) < WEATHER_CACHE_TTL:
+        return _format_weather_message(cache, cached=True)
+
+    try:
+        from urllib.parse import urlencode
+        params = urlencode({
+            'latitude': '43.5992',
+            'longitude': '39.7257',
+            'current': 'temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m',
+            'timezone': 'Europe/Moscow',
+            'wind_speed_unit': 'ms',
+        })
+        url = f"https://api.open-meteo.com/v1/forecast?{params}"
+        req = Request(url, headers={'User-Agent': 'Mesh3-Bot/1.0'})
+        with urlopen(req, timeout=10) as resp:
+            payload = json.loads(resp.read().decode('utf-8') or '{}')
+        if not isinstance(payload, dict) or not isinstance(payload.get('current'), dict):
+            raise ValueError(f"bad response: {str(payload)[:120]}")
+        payload['_fetched_at'] = now_ts
+        _save_weather_cache(payload)
+        return _format_weather_message(payload, cached=False)
+    except Exception as e:
+        debug_print(f"weather fetch error: {e}")
+        if cache:
+            msg = _format_weather_message(cache, cached=True)
+            return truncate_message_utf8(msg + "\n(нет обновления)", 200)
+        return "🌤 Погода Сочи: ошибка получения данных"
+
 DEFAULT_BOT_CONFIG = {
     "enabled": True,
     "enabled_in_broadcast": True,
@@ -86,7 +221,14 @@ DEFAULT_BOT_CONFIG = {
             "reply_in_broadcast": True,
             "reply_in_channels": False,
             "reply_in_private": False,
-            "response_template": "🤖 Доступные команды (регистр не важен):\n• ping - ответ с traceroute\n• status - статус бота\n• help - эта справка"
+            "response_template": "🤖 Доступные команды (регистр не важен):\n• ping - ответ с traceroute\n• status - статус бота\n• погода - погода в Сочи\n• help - эта справка"
+        },
+        "погода": {
+            "enabled": True,
+            "reply_in_broadcast": True,
+            "reply_in_channels": True,
+            "reply_in_private": True,
+            "response_template": "{weather}"
         }
     }
 }
@@ -529,7 +671,7 @@ def get_short_node_name(node_id: str) -> str:
         return node_id[-4:] if len(node_id) > 4 else node_id
 
 
-def wait_for_traceroute(node_id: str, timeout: int = 30) -> Optional[Dict[str, Any]]:
+def wait_for_traceroute(node_id: str, timeout: int = 90) -> Optional[Dict[str, Any]]:
     """Ожидает появления traceroute от указанного узла."""
     start_time = time.time()
     # ts в БД локальный (datetime.now()), а datetime('now') в SQLite — UTC.
@@ -562,7 +704,7 @@ def wait_for_traceroute(node_id: str, timeout: int = 30) -> Optional[Dict[str, A
                 if isinstance(route_data, str):
                     try:
                         route_data = json.loads(route_data)
-                    except:
+                    except Exception:
                         pass
                 
                 if isinstance(route_data, dict):
@@ -612,7 +754,7 @@ def get_traceroute_info_from_row(row: Optional[Dict[str, Any]]) -> str:
         if isinstance(route_data, str):
             try:
                 route_data = json.loads(route_data)
-            except:
+            except Exception:
                 pass
         
         if isinstance(route_data, dict):
@@ -809,7 +951,12 @@ def process_message(msg: Dict[str, Any]) -> Optional[str]:
                 continue
             
             rule_key = str(rule_name).strip().casefold()
-            if clean_text.casefold() == rule_key:
+            msg_key = clean_text.casefold()
+            matched = (msg_key == rule_key)
+            # алиасы
+            if not matched and rule_key == 'погода' and msg_key in ('погода', 'weather', 'pogoda'):
+                matched = True
+            if matched:
                 chat_target = "broadcast" if is_broadcast else "channels" if is_channel else "private"
                 if not rule_data.get(REPLY_TARGET_FIELDS[chat_target], True):
                     debug_print(f"Правило '{rule_name}' выключено для чата '{chat_target}'")
@@ -823,13 +970,13 @@ def process_message(msg: Dict[str, Any]) -> Optional[str]:
                     traceroute_time = format_timestamp(datetime.now().isoformat(timespec='seconds'))
                     if sent:
                         debug_print(f"Ожидаем данные traceroute от {from_id}...")
-                        traceroute_row = wait_for_traceroute(from_id, timeout=30)
+                        traceroute_row = wait_for_traceroute(from_id, timeout=90)
                         if traceroute_row:
                             traceroute_info = get_traceroute_info_from_row(traceroute_row)
                             traceroute_time = format_timestamp(traceroute_row.get('ts', '')) or traceroute_time
                             debug_print(f"Получены данные traceroute для {from_id}")
                         else:
-                            traceroute_info = "❌ Данные traceroute не получены (таймаут 30 сек). Попробуйте отправить команду еще раз."
+                            traceroute_info = "❌ Данные traceroute не получены (таймаут 90 сек). Попробуйте отправить команду еще раз."
                             debug_print(f"Таймаут ожидания traceroute для {from_id}")
                     else:
                         wait_s = retry_after or 30
@@ -847,6 +994,10 @@ def process_message(msg: Dict[str, Any]) -> Optional[str]:
                 elif rule_key == 'status':
                     uptime = get_bot_uptime()
                     response = rule_data.get('response_template', '📊 Статус бота: активен').format(uptime=uptime)
+                
+                elif rule_key in ('погода', 'weather'):
+                    weather_text = get_weather_sochi()
+                    response = rule_data.get('response_template', '{weather}').format(weather=weather_text)
                 
                 else:
                     response = rule_data.get('response_template', '🤖 Команда получена')

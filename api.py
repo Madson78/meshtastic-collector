@@ -236,10 +236,12 @@ def read_json_body(handler):
         length = int(handler.headers.get('Content-Length', 0))
         raw = handler.rfile.read(length) if length > 0 else b'{}'
         data = json.loads(raw or b'{}')
-        return data if isinstance(data, dict) else {}
-    except (ValueError, TypeError) as e:
+        if not isinstance(data, dict):
+            return None
+        return data
+    except (ValueError, TypeError, json.JSONDecodeError) as e:
         print(f"[API ERROR] invalid JSON body: {e}")
-        return {}
+        return None
 
 
 def retention_cutoff(days):
@@ -315,7 +317,7 @@ def _cleanup_old_removal_tasks(max_age_seconds: int = 3600):
                     age = (datetime.now() - started).total_seconds()
                     if age > max_age_seconds:
                         to_remove.append(task_id)
-                except:
+                except Exception:
                     to_remove.append(task_id)
         for task_id in to_remove:
             del _device_removal_tasks[task_id]
@@ -408,7 +410,7 @@ def _delete_nodes_from_db(node_ids: List[str], clear_stats: bool = False) -> Dic
             if ws_module:
                 try:
                     ws_module.notify_node_deleted(node_id)
-                except:
+                except Exception:
                     pass
 
         if clear_stats and ws_module:
@@ -1000,7 +1002,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             if isinstance(route, str):
                 try:
                     route = json.loads(route)
-                except:
+                except Exception:
                     pass
             result.append({'id': row[0], 'ts': row[1], 'from_id': row[2], 'to_id': row[3], 'route': route, 'hops': row[5], 'success': row[6] if len(row) > 6 else 1})
         return self._json(result)
@@ -1057,7 +1059,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                         config_data['location']['latitude'] = pos[0]
                         config_data['location']['longitude'] = pos[1]
                         config_data['location']['altitude'] = pos[2]
-                except:
+                except Exception:
                     pass
                 try:
                     cursor.execute("SELECT battery_level, voltage FROM telemetry WHERE node_id=? ORDER BY ts DESC LIMIT 1", (my_id,))
@@ -1065,7 +1067,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     if tele:
                         config_data['power']['battery_level'] = tele[0]
                         config_data['power']['voltage'] = tele[1]
-                except:
+                except Exception:
                     pass
             
             return self._json(config_data)
@@ -1095,6 +1097,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         if self._discovery_busy_response():
             return
         body = read_json_body(self)
+        if body is None:
+            return self._json({'ok': False, 'error': 'invalid JSON body'}, 400)
         field = body.get('field') if isinstance(body, dict) else None
         if not field:
             return self._json({'ok': False, 'error': 'field is required'}, 400)
@@ -1138,6 +1142,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         if self._discovery_busy_response():
             return
         body = read_json_body(self)
+        if body is None:
+            return self._json({'ok': False, 'error': 'invalid JSON body'}, 400)
         field = body.get('field') if isinstance(body, dict) else None
         if not field:
             return self._json({'ok': False, 'error': 'field is required'}, 400)
@@ -1436,7 +1442,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             try:
                 nodes = cursor.execute("SELECT COUNT(*) FROM nodes WHERE node_id IS NOT NULL").fetchone()[0]
                 msgs = cursor.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
-            except:
+            except Exception:
                 pass
         return self._json({'stats': {'nodes': nodes, 'messages': msgs}})
     
@@ -1525,13 +1531,21 @@ class ApiHandler(BaseHTTPRequestHandler):
                 cursor.execute("""
                     SELECT m.id, m.packet_id, m.delivery_status, m.error_reason, m.ts,
                            a.status as ack_status, a.acked_at, a.error_reason as ack_error
-                    FROM messages m LEFT JOIN message_acks a ON m.packet_id = a.packet_id WHERE m.packet_id = ?
+                    FROM messages m
+                    LEFT JOIN message_acks a ON a.packet_id = m.packet_id
+                    WHERE m.packet_id = ?
+                    ORDER BY a.acked_at DESC, a.id DESC
+                    LIMIT 1
                 """, (packet_id,))
             elif message_id:
                 cursor.execute("""
                     SELECT m.id, m.packet_id, m.delivery_status, m.error_reason, m.ts,
                            a.status as ack_status, a.acked_at, a.error_reason as ack_error
-                    FROM messages m LEFT JOIN message_acks a ON m.packet_id = a.packet_id WHERE m.id = ?
+                    FROM messages m
+                    LEFT JOIN message_acks a ON a.packet_id = m.packet_id
+                    WHERE m.id = ?
+                    ORDER BY a.acked_at DESC, a.id DESC
+                    LIMIT 1
                 """, (message_id,))
             else:
                 return self._json({'error': 'packet_id or message_id required'}, 400)
@@ -1572,6 +1586,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get('Content-Length', 0))
             body = read_json_body(self)
+            if body is None:
+                return self._json({'ok': False, 'error': 'invalid JSON body'}, 400)
             timeout = body.get('timeout_seconds')
             ack_nak_module.configure(timeout_seconds=timeout)
             return self._json({'ok': True, 'message': 'Configuration updated'})
@@ -1609,6 +1625,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get('Content-Length', 0))
             body = read_json_body(self)
+            if body is None:
+                return self._json({'ok': False, 'error': 'invalid JSON body'}, 400)
             node_id = body.get('node_id', '')
             if not node_id:
                 return self._json({'ok': False, 'success': False, 'error': 'node_id required', 'message': 'Не указан ID узла'})
@@ -1634,6 +1652,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             return
         try:
             body = read_json_body(self)
+            if body is None:
+                return self._json({'ok': False, 'error': 'invalid JSON body'}, 400)
             node_id = str((body or {}).get('node_id', '')).strip()
             if not node_id:
                 return self._json({'ok': False, 'error': 'node_id required'}, 400)
@@ -1684,6 +1704,8 @@ class ApiHandler(BaseHTTPRequestHandler):
     def _handle_mark_read(self):
         length = int(self.headers.get('Content-Length', 0))
         body = read_json_body(self)
+        if body is None:
+            return self._json({'ok': False, 'error': 'invalid JSON body'}, 400)
         node_id = body.get('node_id', '')
         if not node_id:
             return self._json({'ok': False, 'error': 'no node_id'}, 400)
@@ -1742,7 +1764,9 @@ class ApiHandler(BaseHTTPRequestHandler):
     def _handle_display_request(self):
         if not display_module:
             return self._json({'ok': False, 'error': 'display module unavailable'}, 503)
-        read_json_body(self)
+        body = read_json_body(self)
+        if body is None:
+            return self._json({'ok': False, 'error': 'invalid JSON body'}, 400)
         with interface_lock:
             iface = iface_ref[0] if iface_ref else None
         if not iface:
@@ -1760,6 +1784,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         if not display_module:
             return self._json({'ok': False, 'error': 'display module unavailable'}, 503)
         body = read_json_body(self)
+        if body is None:
+            return self._json({'ok': False, 'error': 'invalid JSON body'}, 400)
         enabled = bool(body.get('enabled'))
         with interface_lock:
             iface = iface_ref[0] if iface_ref else None
@@ -1778,7 +1804,9 @@ class ApiHandler(BaseHTTPRequestHandler):
     def _handle_display_input(self):
         if not display_module:
             return self._json({'ok': False, 'error': 'display module unavailable'}, 503)
-        body = read_json_body(self) or {}
+        body = read_json_body(self)
+        if body is None:
+            return self._json({'ok': False, 'error': 'invalid JSON body'}, 400)
         # Кнопка переключения экранов работает только при активном зеркале.
         if not display_module.is_mirroring():
             return self._json({'ok': False, 'error': 'Сначала включите «Показать экран»'}, 409)
@@ -1821,6 +1849,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         try:
             import updater
             body = read_json_body(self)
+            if body is None:
+                return self._json({'ok': False, 'error': 'invalid JSON body'}, 400)
             if action == 'check':
                 task = updater.start_check()
             elif action == 'update':
@@ -1875,6 +1905,8 @@ class ApiHandler(BaseHTTPRequestHandler):
     def _handle_firmware_backup_delete(self):
         try:
             body = read_json_body(self)
+            if body is None:
+                return self._json({'ok': False, 'error': 'invalid JSON body'}, 400)
             firmware_store.delete_backup(body.get('id'))
             return self._json({'ok': True})
         except ValueError as e:
@@ -1912,6 +1944,8 @@ class ApiHandler(BaseHTTPRequestHandler):
     def _handle_firmware_delete(self):
         try:
             body = read_json_body(self)
+            if body is None:
+                return self._json({'ok': False, 'error': 'invalid JSON body'}, 400)
             firmware_store.delete_firmware(body.get('id'))
             return self._json({'ok': True})
         except ValueError as e:
@@ -1927,6 +1961,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             return
         try:
             body = read_json_body(self)
+            if body is None:
+                return self._json({'ok': False, 'error': 'invalid JSON body'}, 400)
             task = firmware_store.start_ota(body.get('id'), iface_ref, interface_lock)
             return self._json({'ok': True, 'task': task})
         except ValueError as e:
@@ -1953,6 +1989,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get('Content-Length', 0))
             body = read_json_body(self)
+            if body is None:
+                return self._json({'ok': False, 'error': 'invalid JSON body'}, 400)
         except Exception as e:
             return self._json({'ok': False, 'error': str(e)}, 400)
         chat_id = str(body.get('chat_id', '')).strip()
@@ -1978,6 +2016,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get('Content-Length', 0))
             body = read_json_body(self)
+            if body is None:
+                return self._json({'ok': False, 'error': 'invalid JSON body'}, 400)
         except Exception as e:
             return self._json({'ok': False, 'error': str(e)}, 400)
         node_id = str(body.get('node_id', '')).strip()
@@ -2105,6 +2145,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get('Content-Length', 0))
             body = read_json_body(self)
+            if body is None:
+                return self._json({'valid': False, 'error': 'invalid JSON body'}, 400)
             name = body.get('name', '')
             is_short = body.get('is_short', True)
             if not name:
@@ -2135,6 +2177,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             if length > 10240:
                 return self._json({'ok': False, 'error': 'Message too large'}, 413)
             body = read_json_body(self)
+            if body is None:
+                return self._json({'ok': False, 'error': 'invalid JSON body'}, 400)
             text = body.get('text', '').strip()
             dest = body.get('dest', '').strip()
             want_ack = body.get('want_ack', True)
@@ -2150,10 +2194,24 @@ class ApiHandler(BaseHTTPRequestHandler):
             if len(text) > 200:
                 return self._json({'ok': False, 'error': 'Text too long (max 200 chars)'}, 400)
             if send_text_with_ack_func:
+                # Не держим HTTP слишком долго, но даём очереди шанс отправить.
+                # 10с покрывает несколько сообщений при интервале 2с.
+                # Если таймаут ожидания наступил, задача уже в очереди и будет
+                # отправлена воркером; вернём queued=True без ложной ошибки.
                 result = send_text_with_ack_func(
                     text, dest, want_ack=want_ack,
-                    reply_id=reply_id, hop_limit=hop_limit
+                    reply_id=reply_id, hop_limit=hop_limit,
+                    _wait=True, _timeout=10.0
                 )
+                # enqueue() может вернуть queued+timeout, если сообщение ждало в
+                # очереди дольше HTTP-таймаута. Задача остаётся в очереди и будет
+                # отправлена воркером; не показываем ложную ошибку пользователю.
+                if result.get('queued') and not result.get('packet_id'):
+                    result = dict(result)
+                    result['ok'] = True
+                    result.setdefault('status', 'QUEUED')
+                    result.setdefault('message', 'Сообщение поставлено в очередь отправки')
+                    result.pop('error', None)
                 return self._json(result)
             with interface_lock:
                 iface = iface_ref[0]
@@ -2166,10 +2224,10 @@ class ApiHandler(BaseHTTPRequestHandler):
                 channel_num = int(dest[1:])
                 try:
                     iface.sendText(text, destinationId=BROADCAST_ADDR, channelIndex=channel_num)
-                except:
+                except Exception:
                     try:
                         iface.sendData(text.encode('utf-8'), destinationId=BROADCAST_ADDR, channelIndex=channel_num)
-                    except:
+                    except Exception:
                         iface.sendText(text)
             elif is_private:
                 try:
@@ -2188,16 +2246,16 @@ class ApiHandler(BaseHTTPRequestHandler):
                 cursor = conn.cursor()
                 if is_channel:
                     channel_num = int(dest[1:])
-                    cursor.execute("INSERT INTO messages (ts,from_id,to_id,text,outgoing,hops_away,channel) VALUES (?,?,?,?,?,?,?)",
-                                   (ts, my_id, f"#{channel_num}", text, 1, 0, channel_num))
+                    cursor.execute("INSERT INTO messages (ts,from_id,to_id,text,outgoing,hops_away,channel,delivery_status) VALUES (?,?,?,?,?,?,?,?)",
+                                   (ts, my_id, f"#{channel_num}", text, 1, 0, channel_num, 'SENT'))
                 elif is_private:
-                    cursor.execute("INSERT INTO messages (ts,from_id,to_id,text,outgoing,hops_away,channel) VALUES (?,?,?,?,?,?,?)",
-                                   (ts, my_id, dest, text, 1, 0, 0))
+                    cursor.execute("INSERT INTO messages (ts,from_id,to_id,text,outgoing,hops_away,channel,delivery_status) VALUES (?,?,?,?,?,?,?,?)",
+                                   (ts, my_id, dest, text, 1, 0, 0, 'SENT'))
                 else:
-                    cursor.execute("INSERT INTO messages (ts,from_id,to_id,text,outgoing,hops_away,channel) VALUES (?,?,?,?,?,?,?)",
-                                   (ts, my_id, 'broadcast', text, 1, 0, 0))
+                    cursor.execute("INSERT INTO messages (ts,from_id,to_id,text,outgoing,hops_away,channel,delivery_status) VALUES (?,?,?,?,?,?,?,?)",
+                                   (ts, my_id, 'broadcast', text, 1, 0, 0, 'SENT'))
                 conn.commit()
-            return self._json({'ok': True})
+            return self._json({'ok': True, 'status': 'SENT', 'warning': 'ACK tracking unavailable in fallback send path'})
         except Exception as e:
             print(f"[API ERROR] Send error: {e}")
             return self._json({'ok': False, 'error': str(e)}, 500)
@@ -2205,6 +2263,8 @@ class ApiHandler(BaseHTTPRequestHandler):
     def _handle_traceroute_send(self):
         length = int(self.headers.get('Content-Length', 0))
         body = read_json_body(self)
+        if body is None:
+            return self._json({'ok': False, 'error': 'invalid JSON body'}, 400)
         dest = body.get('dest', '').strip()
         if not dest:
             return self._json({'ok': False, 'error': 'no destination'}, 400)
@@ -2253,6 +2313,8 @@ class ApiHandler(BaseHTTPRequestHandler):
     def _handle_clear_chat_by_dest(self):
         length = int(self.headers.get('Content-Length', 0))
         body = read_json_body(self)
+        if body is None:
+            return self._json({'ok': False, 'error': 'invalid JSON body'}, 400)
         dest = body.get('dest', 'broadcast')
         keep_days = body.get('keep_days', 0)
         conn = get_db_connection()
@@ -2302,7 +2364,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             if ws_module:
                 try:
                     ws_module.notify_chat_cleared(dest, deleted_messages)
-                except:
+                except Exception:
                     pass
             return self._json({'ok': True, 'deleted_messages': deleted_messages, 'dest': dest, 'message': f'Очищено {deleted_messages} сообщений'})
         except Exception as e:
@@ -2312,6 +2374,8 @@ class ApiHandler(BaseHTTPRequestHandler):
     def _handle_clear_chat(self):
         length = int(self.headers.get('Content-Length', 0))
         body = read_json_body(self)
+        if body is None:
+            return self._json({'ok': False, 'error': 'invalid JSON body'}, 400)
         keep_days = body.get('keep_days', 0)
         conn = get_db_connection()
         if not conn:
@@ -2338,7 +2402,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             if ws_module:
                 try:
                     ws_module.notify_chat_cleared('all', messages_deleted)
-                except:
+                except Exception:
                     pass
             return self._json({'ok': True, 'deleted_messages': messages_deleted, 'deleted_packets': packets_deleted, 'message': f'Очищено {messages_deleted} сообщений и {packets_deleted} пакетов'})
         except Exception as e:
@@ -2380,6 +2444,12 @@ class ApiHandler(BaseHTTPRequestHandler):
             return self._json({'ok': False, 'error': 'Request too large (max 50MB)'}, 413)
         
         body = read_json_body(self)
+        
+        if body is None:
+        
+            return self._json({'ok': False, 'error': 'invalid JSON body'}, 400)
+        if body is None:
+            return self._json({'ok': False, 'error': 'invalid JSON body'}, 400)
         node_ids = body.get('node_ids', [])
         remove_from_device = body.get('remove_from_device', True)
         clear_stats = bool(body.get('clear_stats', False))
@@ -2548,6 +2618,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get('Content-Length', 0))
             body = read_json_body(self)
+            if body is None:
+                return self._json({'ok': False, 'error': 'invalid JSON body'}, 400)
             node_id = body.get('node_id', '')
             if not node_id:
                 return self._json({'success': False, 'error': 'node_id required'}, 400)
@@ -2577,6 +2649,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get('Content-Length', 0))
             body = read_json_body(self)
+            if body is None:
+                return self._json({'ok': False, 'error': 'invalid JSON body'}, 400)
             enabled = body.get('enabled', True)
             return self._json(bot_module.toggle_bot(enabled))
         except Exception as e:
@@ -2588,6 +2662,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get('Content-Length', 0))
             body = read_json_body(self)
+            if body is None:
+                return self._json({'ok': False, 'error': 'invalid JSON body'}, 400)
             rule_name = body.get('rule', '')
             enabled = body.get('enabled', True)
             if rule_name:
@@ -2602,6 +2678,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get('Content-Length', 0))
             body = read_json_body(self)
+            if body is None:
+                return self._json({'ok': False, 'error': 'invalid JSON body'}, 400)
             rule_name = body.get('rule', '')
             target = body.get('target', '')
             enabled = body.get('enabled', True)
@@ -2617,6 +2695,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get('Content-Length', 0))
             body = read_json_body(self)
+            if body is None:
+                return self._json({'ok': False, 'error': 'invalid JSON body'}, 400)
             enabled = body.get('enabled', True)
             return self._json(bot_module.toggle_broadcast(enabled))
         except Exception as e:
@@ -2628,6 +2708,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get('Content-Length', 0))
             body = read_json_body(self)
+            if body is None:
+                return self._json({'ok': False, 'error': 'invalid JSON body'}, 400)
             enabled = body.get('enabled', True)
             return self._json(bot_module.toggle_channels(enabled))
         except Exception as e:
@@ -2639,6 +2721,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get('Content-Length', 0))
             body = read_json_body(self)
+            if body is None:
+                return self._json({'ok': False, 'error': 'invalid JSON body'}, 400)
             enabled = body.get('enabled', True)
             return self._json(bot_module.toggle_private(enabled))
         except Exception as e:
@@ -2650,6 +2734,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get('Content-Length', 0))
             body = read_json_body(self)
+            if body is None:
+                return self._json({'ok': False, 'error': 'invalid JSON body'}, 400)
             chat_type = body.get('chat_type', 'broadcast')
             chat_id = body.get('chat_id', None)
             if chat_type == 'all':
@@ -2720,6 +2806,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             return self._json({'ok': False, 'error': 'discovery module unavailable'}, 503)
         try:
             body = read_json_body(self)
+            if body is None:
+                return self._json({'ok': False, 'error': 'invalid JSON body'}, 400)
             if not isinstance(body, dict):
                 return self._json({'ok': False, 'error': 'invalid body'}, 400)
             presets = body.get('presets') or []
@@ -2805,14 +2893,14 @@ def get_health_status():
         if conn:
             conn.cursor().execute("SELECT 1")
             db_ok = True
-    except:
+    except Exception:
         pass
     status = 'ok' if iface_ok and db_ok else 'degraded'
     ack_stats = {}
     if ack_nak_module:
         try:
             ack_stats = ack_nak_module.get_ack_stats()
-        except:
+        except Exception:
             pass
     return {
         'status': status, 'version': VERSION,

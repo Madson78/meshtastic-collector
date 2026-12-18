@@ -451,7 +451,7 @@ def get_traceroute_history(cur, node_id=None, limit=50):
         if isinstance(route, str):
             try:
                 route = json.loads(route)
-            except:
+            except Exception:
                 pass
         
         result.append({

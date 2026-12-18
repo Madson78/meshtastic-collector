@@ -142,8 +142,11 @@ def read_json_body(handler):
     try:
         length = int(handler.headers.get('Content-Length', 0))
         raw = handler.rfile.read(length) if length > 0 else b'{}'
-        return json.loads(raw or b'{}')
-    except (ValueError, TypeError) as e:
+        data = json.loads(raw or b'{}')
+        if not isinstance(data, dict):
+            return None
+        return data
+    except (ValueError, TypeError, json.JSONDecodeError) as e:
         debug_print(f"Invalid JSON body: {e}")
         return None
 
@@ -355,7 +358,7 @@ class Handler(BaseHTTPRequestHandler):
                 req = Request(f"{API_URL}/health")
                 resp = urlopen(req, timeout=5)
                 self._json(json.loads(resp.read()))
-            except:
+            except Exception:
                 self._json({'status': 'unhealthy', 'collector': 'offline'}, 503)
             return
         
@@ -390,7 +393,7 @@ class Handler(BaseHTTPRequestHandler):
                     for row in pos_rows:
                         if row['node_id'] not in positions:
                             positions[row['node_id']] = {'lat': row['latitude'], 'lon': row['longitude']}
-                except:
+                except Exception:
                     pass
                 
                 telemetry = {}
@@ -402,7 +405,7 @@ class Handler(BaseHTTPRequestHandler):
                     for row in tele_rows:
                         if row['node_id'] not in telemetry:
                             telemetry[row['node_id']] = {'batteryLevel': row['battery_level'], 'voltage': row['voltage']}
-                except:
+                except Exception:
                     pass
                 
                 result = []
@@ -579,7 +582,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 nodes = conn.execute("SELECT COUNT(*) FROM nodes WHERE node_id IS NOT NULL").fetchone()[0]
                 msgs = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
-            except:
+            except Exception:
                 nodes = 0
                 msgs = 0
             conn.close()
@@ -673,7 +676,7 @@ class Handler(BaseHTTPRequestHandler):
                         try:
                             route = json.loads(route)
                             item['route'] = route
-                        except:
+                        except Exception:
                             pass
                     if isinstance(route, list) and route:
                         item['route'] = {'to': route, 'from': list(reversed(route)) if len(route) > 1 else route}
@@ -945,7 +948,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     import websocket as ws_module
                     ws_module.notify_chat_cleared(dest, deleted_messages)
-                except:
+                except Exception:
                     pass
                 return self._json({'ok': True, 'deleted_messages': deleted_messages, 'dest': dest, 'message': f'Очищено {deleted_messages} сообщений'})
             except Exception as e:
@@ -978,7 +981,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     import websocket as ws_module
                     ws_module.notify_chat_cleared('all', messages_deleted)
-                except:
+                except Exception:
                     pass
                 return self._json({'ok': True, 'deleted_messages': messages_deleted, 'deleted_packets': packets_deleted, 'message': f'Очищено {messages_deleted} сообщений и {packets_deleted} пакетов'})
             except Exception as e:
@@ -1127,7 +1130,7 @@ class Handler(BaseHTTPRequestHandler):
                 resp_data = self._proxy_request('/api/nodes/refresh', method='POST', data=body)
                 try:
                     result = json.loads(resp_data)
-                except:
+                except Exception:
                     result = {'ok': False, 'success': False, 'error': 'Invalid response', 'message': 'Неверный ответ от коллектора'}
                 self._json(result, 200)
             except URLError as e:
@@ -1153,7 +1156,11 @@ class Handler(BaseHTTPRequestHandler):
                     self.end_headers()
                     self.wfile.write(resp_data)
                 except Exception as e:
-                    self._json({'ok': False, 'error': 'collector offline'}, 503)
+                    err = str(e)
+                    if 'timed out' in err.lower():
+                        self._json({'ok': False, 'error': 'collector timeout', 'message': 'Коллектор не ответил вовремя. Сообщение могло быть поставлено в очередь — проверьте статус доставки.'}, 504)
+                    else:
+                        self._json({'ok': False, 'error': 'collector offline', 'message': 'Коллектор временно недоступен'}, 503)
                 return
 
         if self.path.startswith('/api/firmware/upload'):

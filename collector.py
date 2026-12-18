@@ -241,12 +241,12 @@ class GracefulShutdown:
         
         try:
             bot.stop_bot()
-        except:
+        except Exception:
             pass
         
         try:
             ack_nak.stop_pending_cleaner()
-        except:
+        except Exception:
             pass
     
     def _cleanup(self):
@@ -308,7 +308,7 @@ class GracefulShutdown:
                 try:
                     db.rollback()
                     db.close()
-                except:
+                except Exception:
                     pass
         
         print("⏳ Ожидание завершения потоков...")
@@ -369,7 +369,8 @@ DEFAULT_CONFIG = {
     'collect_stats_all_roles': 'true',
     'ack_timeout_seconds': '30',
     'max_pending_lifetime': '120',
-    'max_total_pending': '500'
+    'max_total_pending': '500',
+    'openweather_api_key': ''
 }
 
 def load_config():
@@ -399,6 +400,9 @@ collect_stats_all_roles = true
 ack_timeout_seconds = 30
 max_pending_lifetime = 120
 max_total_pending = 500
+
+# Погода бота "погода" (г. Сочи) берётся из Open-Meteo, API-ключ не нужен.
+openweather_api_key = 
 """
         with open(CONFIG_FILE, 'w') as f:
             f.write(example_config)
@@ -456,6 +460,8 @@ max_total_pending = 500
                             config['max_pending_lifetime'] = int(value)
                         elif key == 'max_total_pending':
                             config['max_total_pending'] = int(value)
+                        elif key == 'openweather_api_key':
+                            config['openweather_api_key'] = value
             print(f"✅ Загружена конфигурация из: {CONFIG_FILE}")
         except Exception as e:
             print(f"❌ Ошибка загрузки конфигурации: {e}")
@@ -465,6 +471,12 @@ max_total_pending = 500
     DEBUG_CHANNELS = config.get('debug_channels', False)
     COLLECT_STATS = config.get('collect_stats', True)
     COLLECT_STATS_ALL_ROLES = config.get('collect_stats_all_roles', True)
+
+    # Совместимость: ранее ключ погоды задавался через конфиг/env.
+    # Текущий источник погоды (Open-Meteo) ключ не требует.
+    weather_key = str(config.get('openweather_api_key') or '').strip()
+    if weather_key and not os.environ.get('OPENWEATHER_API_KEY'):
+        os.environ['OPENWEATHER_API_KEY'] = weather_key
     
     return config
 
@@ -1685,12 +1697,14 @@ def _send_text_now(text: str, dest: str, channel: int = 0, want_ack: bool = True
 
 def send_text_with_ack(text: str, dest: str, channel: int = 0, want_ack: bool = True,
                        reply_id=None, hop_limit=None, retry_count: int = 0,
-                       _wait: bool = True) -> Dict[str, Any]:
+                       _wait: bool = True, _timeout: float = 30.0) -> Dict[str, Any]:
     """
-    Отправка текста через очередь с интервалом 2 с между пакетами.
+    Отправка текста через очередь с минимальным интервалом между отправками.
 
-    Прошивка отклоняет TEXT_MESSAGE_APP, отправленные чаще чем раз в 2 секунды
-    (RATE_LIMIT_EXCEEDED), поэтому повторяем это ограничение на своей стороне.
+    Прошивка отклоняет TEXT_MESSAGE_APP чаще чем раз в 2 секунды
+    (RATE_LIMIT_EXCEEDED), поэтому очередь сериализует отправки.
+    Для HTTP API используйте небольшой _timeout: при переполнении очереди
+    задача остаётся в очереди, а вызывающий получает queued=True.
     """
     def job():
         return _send_text_now(
@@ -1698,7 +1712,7 @@ def send_text_with_ack(text: str, dest: str, channel: int = 0, want_ack: bool = 
             reply_id=reply_id, hop_limit=hop_limit, retry_count=retry_count,
         )
 
-    return message_queue.default_queue.enqueue(job, wait=_wait)
+    return message_queue.default_queue.enqueue(job, wait=_wait, timeout=_timeout)
 
 
 def retry_nak_message(ack_data, retry_count):
@@ -1828,7 +1842,7 @@ def onReceive(packet, interface):
                     'reply_id': decoded.get('replyId') or (decoded.get('data') or {}).get('replyId'),
                     'delivery_status': 'DELIVERED'
                 })
-            except:
+            except Exception:
                 pass
 
         elif portnum == 'POSITION_APP':
@@ -1954,7 +1968,7 @@ def onReceive(packet, interface):
                             'num_packets_rx_bad': stats.get('num_packets_rx_bad', 0),
                             'num_tx_relay': stats.get('num_tx_relay', 0)
                         })
-                    except:
+                    except Exception:
                         pass
 
         elif portnum == 'ROUTING_APP' or portnum == 'TRACEROUTE_APP':
