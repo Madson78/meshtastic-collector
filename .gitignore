@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Виртуальные окружения
+venv/
+.venv/
+
+# Локальная БД и служебные файлы SQLite
+*.db
+*.db-shm
+*.db-wal
+
+# Локальная конфигурация и секреты
+collector.conf
+.api_key
+bot_config.json
+bot_state.json
+bot_config.json.lock
+bot_state.json.lock
+update_status.json
+
+# Рантайм-данные
+logs/
+map_tiles/
+backups/
+firmware/
+dist/
+
+# Временные файлы
+*.tmp
+*.bak
+*.orig
+weather/

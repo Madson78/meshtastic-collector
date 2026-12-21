@@ -1,0 +1,62 @@
+# Meshtastic Collector Configuration File
+# 
+# Режимы подключения:
+#   mode = usb    - подключение через USB (COM-порт)
+#   mode = tcp    - подключение через TCP/IP (сеть)
+#
+# Для USB режима:
+#   port = /dev/ttyACM0    - путь к USB устройству (Linux)
+#   port = COM3            - путь к COM порту (Windows)
+#
+# Для TCP режима:
+#   host = 192.168.88.27   - IP адрес Meshtastic устройства
+#   tcp_port = 4403        - TCP порт (обычно 4403)
+
+mode = tcp
+host = 192.168.88.14
+tcp_port = 4403
+
+# mode = usb
+# port = /dev/ttyACM0
+
+# Путь к базе данных.
+# Абсолютный (например /var/lib/mesh3/mesh_data.db) или относительный —
+# тогда считается от каталога проекта (рядом с collector.py).
+db_path = mesh_data.db
+
+# Порт для API
+api_port = 8765
+
+# Порт для WebSocket
+websocket_port = 8766
+
+# Аутентификация API (true/false)
+enable_auth = false
+
+# Автоматическая очистка старых данных (дней)
+max_messages_age_days = 60
+cleanup_interval_hours = 48
+
+# Отладка входящих пакетов (true/false) - вывод всех входящих пакетов в консоль
+debug_packets = false
+
+# Отладка исходящих пакетов (true/false) - вывод всех исходящих сообщений в консоль
+debug_outgoing = false
+
+# Отладка каналов (true/false) - вывод подробной информации о загрузке каналов
+debug_channels = false
+
+# Сбор статистики (телеметрия, позиции, статистика сети)
+collect_stats = true
+
+# Сбор статистики для всех ролей (true - все узлы, false - только роутеры)
+collect_stats_all_roles = true
+
+# Таймаут ожидания ACK в секундах
+ack_timeout_seconds = 30
+
+# Максимальное время жизни записи (страховка)
+max_pending_lifetime = 120
+
+# Максимальное количество ожидающих записей
+max_total_pending = 500
