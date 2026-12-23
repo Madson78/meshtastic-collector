@@ -332,6 +332,44 @@ class ApiTests(unittest.TestCase):
         finally:
             api.send_text_with_ack_func = old_send
 
+    def test_device_reboot_sends_admin_command(self):
+        old_iface = api.iface_ref
+        old_lock = api.interface_lock
+        sent = []
+
+        class LocalNode:
+            def _sendAdmin(self, msg, wantResponse=False):
+                sent.append((msg, wantResponse))
+
+        class Iface:
+            myInfo = types.SimpleNamespace(myNodeNum=1)
+            localNode = LocalNode()
+
+        class FakeLock:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        api.iface_ref = [Iface()]
+        api.interface_lock = FakeLock()
+        try:
+            handler = FakeHandler('/api/device/reboot')
+            handler._handle_device_reboot()
+            self.assertTrue(handler.result.get('ok'))
+            self.assertEqual(len(sent), 1)
+            msg, want_response = sent[0]
+            self.assertEqual(msg.reboot_seconds, 1)
+            self.assertFalse(want_response)
+        finally:
+            api.iface_ref = old_iface
+            api.interface_lock = old_lock
+
+    def test_dashboard_proxies_device_reboot(self):
+        handler = FakeDashboardHandler('/api/device/reboot', b'{}')
+        handler.do_POST()
+        self.assertEqual(handler.proxied, ('/api/device/reboot', 'POST', b'{}'))
+
     def test_dashboard_proxies_bot_rule_target(self):
         body = b'{"rule": "ping", "target": "channels", "enabled": true}'
         handler = FakeDashboardHandler('/api/bot/rule/target', body)

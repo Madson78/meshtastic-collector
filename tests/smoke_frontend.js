@@ -178,6 +178,12 @@ assert.strictEqual(sandbox.detectLogLevel('INFO', '[ROUTING_DEBUG] test'), 'DEBU
 assert.strictEqual(sandbox.detectLogLevel('BOT DEBUG', 'timeout'), 'DEBUG');
 assert.strictEqual(sandbox.detectLogLevel('WARNING', 'warn'), 'WARNING');
 assert.strictEqual(sandbox.detectLogLevel('INFO', 'обычное сообщение'), 'INFO');
+assert.ok(html.includes('id="device-reboot-btn"'), 'config header misses reboot button');
+assert.ok(html.includes('rebootDevice()'), 'reboot button has no handler');
+assert.ok(html.includes('Перезагрузить'), 'reboot button misses label');
+assert.strictEqual(typeof sandbox.rebootDevice, 'function', 'rebootDevice missing');
+assert.ok(fs.readFileSync(path.join(root, 'config-ui.js'), 'utf8').includes("'/api/device/reboot'"),
+  'rebootDevice must call /api/device/reboot');
 assert.ok(wsClientSource.includes('syncPendingDeliveryStatuses'),
   'websocket client misses delivery status re-sync after reconnect');
 assert.ok(wsClientSource.includes('loadMessages()'),

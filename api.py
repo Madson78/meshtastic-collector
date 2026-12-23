@@ -1279,6 +1279,26 @@ class ApiHandler(BaseHTTPRequestHandler):
             print(f"[API ERROR] /device_config save: {e}")
             return self._json({'ok': False, 'error': str(e)}, 500)
 
+    def _handle_device_reboot(self):
+        """Принудительно отправить AdminMessage(reboot_seconds) локальной ноде."""
+        with interface_lock:
+            iface = iface_ref[0]
+        if not iface or not iface.myInfo:
+            return self._json({'ok': False, 'error': 'radio not ready'}, 503)
+        local_node = getattr(iface, 'localNode', None)
+        if local_node is None or not hasattr(local_node, '_sendAdmin'):
+            return self._json({'ok': False, 'error': 'local node unavailable'}, 503)
+        try:
+            from meshtastic.protobuf import admin_pb2
+            msg = admin_pb2.AdminMessage()
+            msg.reboot_seconds = 1
+            local_node._sendAdmin(msg, wantResponse=False)
+            print("[API] Отправлена принудительная команда перезагрузки устройства")
+            return self._json({'ok': True, 'message': 'Команда перезагрузки отправлена на устройство'})
+        except Exception as e:
+            print(f"[API ERROR] /api/device/reboot: {e}")
+            return self._json({'ok': False, 'error': str(e)}, 500)
+    
     def _handle_channels(self):
         """
         Обработчик GET /channels - возвращает список каналов из БД

@@ -1228,7 +1228,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith('/api/firmware/backup'):
             return self._proxy_json(self.path, method='POST', timeout=90)
 
-        if (self.path in ('/api/chat_notifications', '/api/nodes/flag', '/api/nodes/neighbor_info')
+        if (self.path in ('/api/chat_notifications', '/api/nodes/flag', '/api/nodes/neighbor_info',
+                          '/api/device/reboot')
                 or self.path.startswith('/api/updater/')
                 or self.path.startswith('/api/firmware/')
                 or self.path.startswith('/api/display/')

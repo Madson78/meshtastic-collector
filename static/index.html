@@ -715,7 +715,10 @@
         </div>
 
         <div class="panel" id="panel-config">
-            <div class="chat-header">⚙️ Конфигурация моей ноды</div>
+            <div class="chat-header">
+                <span>⚙️ Конфигурация моей ноды</span>
+                <button class="btn-secondary" id="device-reboot-btn" onclick="rebootDevice()" title="Принудительно перезагрузить устройство" style="font-size: 12px;">🔄 Перезагрузить</button>
+            </div>
             <div class="table-wrap" style="padding: 20px;">
                 <div id="config-container">
                     <div style="text-align:center;padding:40px;">Загрузка конфигурации...</div>

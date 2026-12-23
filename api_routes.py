@@ -134,6 +134,7 @@ DISPLAY_POST: List[Route] = [
 CONFIG_POST: List[Route] = [
     Route('/lora_config', '_handle_lora_config_save'),
     Route('/device_config', '_handle_device_config_save'),
+    Route('/api/device/reboot', '_handle_device_reboot'),
 ]
 
 BOT_POST: List[Route] = [

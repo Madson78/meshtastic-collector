@@ -1100,7 +1100,34 @@ async function refreshChannels() {
     }
 }
 
+// Принудительная перезагрузка устройства через AdminMessage(reboot_seconds)
+async function rebootDevice() {
+    const btn = document.getElementById('device-reboot-btn');
+    if (btn && btn.disabled) return;
+    if (btn) btn.disabled = true;
+    try {
+        const r = await fetch('/api/device/reboot', { method: 'POST' });
+        const data = await r.json().catch(() => ({}));
+        const ok = r.ok && data.ok;
+        if (typeof showToast === 'function') {
+            showToast({
+                title: ok ? 'Перезагрузка устройства' : 'Ошибка перезагрузки',
+                message: ok ? (data.message || 'Команда перезагрузки отправлена')
+                            : (data.error || `Ошибка HTTP ${r.status}`),
+                type: ok ? 'success' : 'error',
+            });
+        }
+    } catch (e) {
+        console.error('rebootDevice error:', e);
+        if (typeof showToast === 'function') {
+            showToast({ title: 'Ошибка перезагрузки', message: e.message, type: 'error' });
+        }
+    } finally {
+        if (btn) btn.disabled = false;
+    }
+}
 // Делаем функции глобальными для доступа из HTML
+window.rebootDevice = rebootDevice;
 window.loadMyConfig = loadMyConfig;
 window.loadChannels = loadChannels;
 window.refreshChannels = refreshChannels;
