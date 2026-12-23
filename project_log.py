@@ -5,6 +5,7 @@
 """
 
 import os
+import re
 import threading
 from collections import deque
 from datetime import date, datetime, timedelta
@@ -153,6 +154,42 @@ def recent(limit: int = 200) -> List[Dict[str, str]]:
     return parsed + result
 
 
+_KNOWN_LEVELS = ('DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL')
+_LEVEL_ALIASES = {'WARN': 'WARNING', 'FATAL': 'CRITICAL'}
+
+
+def normalize_level(level: Optional[str], message: str = '') -> str:
+    """Приводит уровень к стандартному виду, при необходимости определяя его по тексту."""
+    raw = str(level or '').strip().upper()
+    raw = _LEVEL_ALIASES.get(raw, raw)
+    if raw in _KNOWN_LEVELS:
+        if raw == 'INFO':
+            return infer_level(message)
+        return raw
+    if 'DEBUG' in raw:
+        return 'DEBUG'
+    if 'WARN' in raw:
+        return 'WARNING'
+    if 'ERR' in raw or 'CRIT' in raw or 'FATAL' in raw:
+        return 'ERROR'
+    return infer_level(message)
+
+
+def infer_level(message: str) -> str:
+    """Определяет уровень по маркерам в тексте сообщения."""
+    text = str(message or '')
+    upper = text.upper()
+    if (re.search(r'\[(?:ERROR|CRITICAL|FATAL)\]', upper)
+            or '❌' in text or 'TRACEBACK' in upper or 'EXCEPTION' in upper):
+        return 'ERROR'
+    if (re.search(r'\[(?:WARN|WARNING)\]', upper)
+            or '⚠' in text or 'ТАЙМАУТ' in upper):
+        return 'WARNING'
+    if re.search(r'\[(?:[A-Z0-9_ ]*DEBUG|ACK2\.8)\]', upper) or upper.startswith('DEBUG:'):
+        return 'DEBUG'
+    return 'INFO'
+
+
 def _parse_line(line: str) -> Dict[str, str]:
     text = line.rstrip('\n')
     level = 'INFO'
@@ -165,9 +202,13 @@ def _parse_line(line: str) -> Dict[str, str]:
             if rest.startswith('['):
                 end2 = rest.find(']')
                 if end2 > 0:
-                    level = rest[1:end2]
-                    rest = rest[end2 + 1:].lstrip()
+                    tag = rest[1:end2].strip()
+                    normalized = _LEVEL_ALIASES.get(tag.upper(), tag.upper())
+                    if normalized in _KNOWN_LEVELS:
+                        level = normalized
+                        rest = rest[end2 + 1:].lstrip()
             text = rest
+    level = normalize_level(level, text)
     return {'level': level, 'message': text, 'timestamp': timestamp}
 
 

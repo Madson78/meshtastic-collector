@@ -30,6 +30,9 @@ document.addEventListener('visibilitychange', function() {
 });
 
 async function init() {
+    if (typeof initLogLevelFilter === 'function') {
+        initLogLevelFilter();
+    }
     await getMyId();
     await loadNodes();
     if (typeof loadStats === 'function') {
@@ -144,6 +147,9 @@ window.addLogEntry = addLogEntry;
 window.clearLogs = clearLogs;
 window.toggleAutoScroll = toggleAutoScroll;
 window.refreshLogScroll = refreshLogScroll;
+window.setLogLevelFilter = setLogLevelFilter;
+window.initLogLevelFilter = initLogLevelFilter;
+window.detectLogLevel = detectLogLevel;
 
 window.forceRefreshNodesTable = function() {
     console.log('🔄 forceRefreshNodesTable: принудительное обновление');

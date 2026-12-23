@@ -27,7 +27,7 @@ let originalTitle = '';
 let selectedNodes = new Set();
 let lastClickedNodeId = null;
 
-// Максимальная длина сообщения
+// Максимальная длина сообщения (в байтах UTF-8, лимит Meshtastic)
 const MAX_MESSAGE_LENGTH = 200;
 
 // Глобальная переменная для хранения данных телеметрии для графика

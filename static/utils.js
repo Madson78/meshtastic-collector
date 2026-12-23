@@ -30,6 +30,58 @@ function escapeJsString(s) {
 }
 
 /**
+ * Длина строки в байтах UTF-8 (лимит Meshtastic считается в байтах).
+ * @param {string} s - строка
+ * @returns {number} количество байт UTF-8
+ */
+function utf8ByteLength(s) {
+    if (s === null || s === undefined) return 0;
+    const str = String(s);
+    let bytes = 0;
+    for (let i = 0; i < str.length; i++) {
+        const code = str.charCodeAt(i);
+        if (code < 0x80) {
+            bytes += 1;
+        } else if (code < 0x800) {
+            bytes += 2;
+        } else if (code >= 0xD800 && code <= 0xDBFF && i + 1 < str.length) {
+            const next = str.charCodeAt(i + 1);
+            if (next >= 0xDC00 && next <= 0xDFFF) {
+                bytes += 4;
+                i++;
+            } else {
+                bytes += 3;
+            }
+        } else {
+            bytes += 3;
+        }
+    }
+    return bytes;
+}
+
+/**
+ * Обрезает строку до заданного количества байт UTF-8 без разрыва символа.
+ * @param {string} s - строка
+ * @param {number} maxBytes - максимальное количество байт
+ * @returns {string} обрезанная строка
+ */
+function truncateToUtf8Bytes(s, maxBytes) {
+    if (s === null || s === undefined) return '';
+    const str = String(s);
+    if (utf8ByteLength(str) <= maxBytes) return str;
+    let out = '';
+    let bytes = 0;
+    for (const ch of str) {
+        const cp = ch.codePointAt(0);
+        const chBytes = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+        if (bytes + chBytes > maxBytes) break;
+        out += ch;
+        bytes += chBytes;
+    }
+    return out;
+}
+
+/**
  * Форматирует timestamp в человекочитаемый вид (например, "5м назад")
  * @param {string} timestamp - ISO timestamp
  * @returns {string} отформатированная строка

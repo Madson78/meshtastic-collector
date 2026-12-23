@@ -170,7 +170,7 @@ class WebSocketLogger:
                         return
                     try:
                         self._ws_module.notify_log({
-                            'level': 'INFO',
+                            'level': project_log.infer_level(msg),
                             'message': msg,
                             'timestamp': datetime.now().isoformat(timespec='seconds')
                         })
@@ -1601,8 +1601,8 @@ def _send_text_now(text: str, dest: str, channel: int = 0, want_ack: bool = True
     if not text or len(text) == 0:
         return {'ok': False, 'error': 'empty message', 'packet_id': None}
     
-    if len(text) > MAX_MESSAGE_LENGTH:
-        return {'ok': False, 'error': f'Text too long (max {MAX_MESSAGE_LENGTH} chars)', 'packet_id': None}
+    if len(text.encode('utf-8')) > MAX_MESSAGE_LENGTH:
+        return {'ok': False, 'error': f'Text too long (max {MAX_MESSAGE_LENGTH} bytes UTF-8)', 'packet_id': None}
     
     is_broadcast = dest == 'broadcast' or dest == ''
     is_channel = dest.startswith('#')
@@ -2013,11 +2013,15 @@ def onReceive(packet, interface):
                     request_id = routing.get('requestId')
                 error_reason = routing.get('errorReason') if isinstance(routing, dict) else None
                 is_trace = isinstance(routing, dict) and 'traceRouteResponse' in routing
-                print(
-                    f"[ROUTING_DEBUG] from={from_id} to={to_id} req={request_id} "
-                    f"err={error_reason} ch={packet.get('channel')} id={packet.get('id')} "
-                    f"trace={is_trace} rx_snr={packet.get('rxSnr')} rx_rssi={packet.get('rxRssi')}"
-                )
+                # Диагностическую строку пишем только при включённой отладке
+                # пакетов, для traceRoute и для NAK/ошибок. Обычные служебные
+                # self-ACK без pending не засоряют лог.
+                if DEBUG_PACKETS or is_trace or error_reason not in (None, '', 'NONE', 0):
+                    print(
+                        f"[ROUTING_DEBUG] from={from_id} to={to_id} req={request_id} "
+                        f"err={error_reason} ch={packet.get('channel')} id={packet.get('id')} "
+                        f"trace={is_trace} rx_snr={packet.get('rxSnr')} rx_rssi={packet.get('rxRssi')}"
+                    )
                 # ACK/NAK приходят как ROUTING_APP (без traceRouteResponse).
                 if isinstance(routing, dict) and not is_trace:
                     try:

@@ -251,7 +251,7 @@ class Handler(BaseHTTPRequestHandler):
         filepath = resolve_static_path(path)
         if filepath and os.path.isfile(filepath):
             self.send_response(200)
-            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Cache-Control', 'no-store, no-cache, must-revalidate')
             if filepath.endswith('.css'):
                 self.send_header('Content-Type', 'text/css')
             elif filepath.endswith('.html'):

@@ -312,6 +312,26 @@ class ApiTests(unittest.TestCase):
         self.assertFalse(api._should_reset_nodedb(['!aaa', '!bbb', '!ccc', '!local'], device, None))
         self.assertFalse(api._should_reset_nodedb(['!aaa', '!bbb', '!ccc'], {'!aaa', '!bbb', '!local'}, '!local'))
 
+    def test_send_utf8_byte_limit(self):
+        old_send = api.send_text_with_ack_func
+        calls = []
+        api.send_text_with_ack_func = lambda text, dest, **kwargs: (
+            calls.append(text) or {'ok': True, 'status': 'SENT'}
+        )
+        try:
+            handler = FakeHandler('/send', {'text': 'я' * 100, 'dest': ''})
+            handler._handle_send()
+            self.assertTrue(handler.result.get('ok'))
+            self.assertEqual(len(calls), 1)
+
+            handler2 = FakeHandler('/send', {'text': 'я' * 101, 'dest': ''})
+            handler2._handle_send()
+            self.assertFalse(handler2.result.get('ok'))
+            self.assertIn('200 bytes', handler2.result.get('error', ''))
+            self.assertEqual(len(calls), 1)
+        finally:
+            api.send_text_with_ack_func = old_send
+
     def test_dashboard_proxies_bot_rule_target(self):
         body = b'{"rule": "ping", "target": "channels", "enabled": true}'
         handler = FakeDashboardHandler('/api/bot/rule/target', body)

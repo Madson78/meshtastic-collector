@@ -354,11 +354,14 @@ def on_ack_nak(packet: Dict[str, Any]) -> None:
             with _stats_lock:
                 _ack_stats['unmatched_acks'] += 1
                 unmatched = _ack_stats['unmatched_acks']
-            if unmatched <= 3 or unmatched % 100 == 0:
-                print(f"[ACK2.8] ACK без pending (всего: {unmatched}): request_id={request_id} "
-                      f"error_reason={routing.get('errorReason')} "
-                      f"from={_format_node_ref(packet.get('fromId') or packet.get('from'), packet.get('from'))} "
-                      f"to={_format_node_ref(packet.get('toId') or packet.get('to'), packet.get('to'))}")
+            # В обычном логе не шумим: счётчик доступен в статистике ACK,
+            # подробности пишутся только при включённой отладке пакетов.
+            debug_print(
+                f"ACK без pending (всего: {unmatched}): request_id={request_id} "
+                f"error_reason={routing.get('errorReason')} "
+                f"from={_format_node_ref(packet.get('fromId') or packet.get('from'), packet.get('from'))} "
+                f"to={_format_node_ref(packet.get('toId') or packet.get('to'), packet.get('to'))}"
+            )
             debug_print(
                 "[ACK2.8] "
                 + _safe_json_for_log({

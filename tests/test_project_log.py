@@ -63,6 +63,20 @@ class ProjectLogTests(unittest.TestCase):
         self.assertEqual([e['message'] for e in recent], ['файл 1', 'файл 2'])
         self.assertEqual(recent[1]['level'], 'WARNING')
 
+    def test_parse_line_preserves_unknown_tag_and_infers_level(self):
+        parsed = project_log._parse_line('[t1] [ROUTING_DEBUG] from=!abc\n')
+        self.assertEqual(parsed['level'], 'DEBUG')
+        self.assertIn('[ROUTING_DEBUG]', parsed['message'])
+
+    def test_neutral_timestamp_infers_level(self):
+        parsed = project_log._parse_line('[15.08.53 21.12.2026] ❌ NAK: TEST\n')
+        self.assertEqual(parsed['level'], 'ERROR')
+        self.assertEqual(parsed['timestamp'], '15.08.53 21.12.2026')
+        self.assertEqual(parsed['message'], '❌ NAK: TEST')
+        self.assertEqual(project_log.infer_level('⚠️ Таймаут'), 'WARNING')
+        self.assertEqual(project_log.infer_level('[BOT DEBUG] ping'), 'DEBUG')
+        self.assertEqual(project_log.infer_level('обычное сообщение'), 'INFO')
+
     def test_log_uses_human_readable_timestamp(self):
         project_log.log('INFO', 'привет')
         project_log._close_handle()

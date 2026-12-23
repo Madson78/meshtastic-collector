@@ -42,19 +42,20 @@ async function sendMsg() {
     let text = input.value.trim();
     if (!text) return;
     
-    if (text.length > MAX_MESSAGE_LENGTH) {
+    const textBytes = utf8ByteLength(text);
+    if (textBytes > MAX_MESSAGE_LENGTH) {
         const confirmed = await showConfirmDialog({
             type: 'warning',
             title: 'Сообщение слишком длинное',
             warning: '⚠️ Превышен лимит длины сообщения',
-            message: `Ваше сообщение содержит ${text.length} символов.\nМаксимальная длина: ${MAX_MESSAGE_LENGTH} символов.\n\nСообщение будет обрезано до ${MAX_MESSAGE_LENGTH} символов.`,
-            details: text.substring(0, 150) + (text.length > 150 ? '...' : ''),
+            message: `Ваше сообщение содержит ${textBytes} байт.\nМаксимальная длина: ${MAX_MESSAGE_LENGTH} байт.\n\nСообщение будет обрезано до ${MAX_MESSAGE_LENGTH} байт.`,
+            details: truncateToUtf8Bytes(text, 150) + (textBytes > 150 ? '...' : ''),
             confirmText: '✂️ Обрезать и отправить',
             cancelText: 'Отмена'
         });
         
         if (confirmed) {
-            text = text.substring(0, MAX_MESSAGE_LENGTH);
+            text = truncateToUtf8Bytes(text, MAX_MESSAGE_LENGTH);
         } else {
             return;
         }

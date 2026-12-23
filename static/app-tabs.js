@@ -114,6 +114,9 @@ function showTab(name, event) {
         if (typeof window.loadFirmwareSection === 'function') window.loadFirmwareSection();
     }
     if (name === 'log') {
+        if (typeof initLogLevelFilter === 'function') {
+            initLogLevelFilter();
+        }
         setTimeout(() => {
             refreshLogScroll();
             initLogScrollHandler();

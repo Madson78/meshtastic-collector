@@ -1802,6 +1802,25 @@ tr:hover td {
 }
 
 /* ==================== ЛОГИ ==================== */
+.log-level-select {
+    background: #161b22;
+    color: #e2e8f0;
+    border: 1px solid #30363d;
+    border-radius: 4px;
+    padding: 4px 8px;
+    font-size: 12px;
+    cursor: pointer;
+}
+
+.log-level-select:focus {
+    outline: none;
+    border-color: #58a6ff;
+}
+
+.log-entry.log-filtered-out {
+    display: none;
+}
+
 .log-container {
     flex: 1;
     overflow-y: auto;
@@ -1855,6 +1874,11 @@ tr:hover td {
 
 .log-level-DEBUG {
     color: #a78bfa;
+}
+
+.log-level-CRITICAL {
+    color: #ff5c5c;
+    font-weight: 700;
 }
 
 .log-message {

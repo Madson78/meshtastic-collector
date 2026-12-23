@@ -72,6 +72,15 @@ for (const fn of [
 }
 
 assert.strictEqual(sandbox.hexToAscii('48656c6c6f'), 'Hello');
+assert.strictEqual(sandbox.utf8ByteLength('abc'), 3);
+assert.strictEqual(sandbox.utf8ByteLength('яя'), 4);
+assert.strictEqual(sandbox.utf8ByteLength('😀'), 4);
+assert.strictEqual(sandbox.truncateToUtf8Bytes('яяя', 4), 'яя');
+assert.strictEqual(sandbox.utf8ByteLength(sandbox.truncateToUtf8Bytes('😀😀😀', 7)), 4);
+assert.ok(fs.readFileSync(path.join(root, 'app-input.js'), 'utf8').includes('байт'),
+  'message length counter must show bytes');
+assert.ok(fs.readFileSync(path.join(root, 'app-chat.js'), 'utf8').includes('utf8ByteLength'),
+  'sendMsg must check UTF-8 byte length');
 assert.strictEqual(sandbox.formatDateTime('2026-12-09T18:00:00'), '18.00.00 09.12.2026');
 assert.strictEqual(sandbox.formatDateTime('2026-12-09 18:00:05'), '18.00.05 09.12.2026');
 assert.strictEqual(sandbox.formatDateTime('18.00.00 09.12.2026'), '18.00.00 09.12.2026');
@@ -160,6 +169,15 @@ assert.strictEqual(typeof sandbox.toggleDisplayMirror, 'function', 'display mirr
 const wsClientSource = fs.readFileSync(path.join(root, 'websocket_client.js'), 'utf8');
 assert.ok(wsClientSource.includes('display_frame'), 'websocket client misses display_frame handler');
 assert.ok(wsClientSource.includes('log_history'), 'websocket client misses log history handler');
+assert.ok(html.includes('id="log-level-filter"'), 'log tab misses log level filter');
+assert.ok(html.includes('setLogLevelFilter(this.value)'), 'log level filter has no handler');
+assert.strictEqual(typeof sandbox.setLogLevelFilter, 'function', 'setLogLevelFilter missing');
+assert.strictEqual(typeof sandbox.detectLogLevel, 'function', 'detectLogLevel missing');
+assert.strictEqual(sandbox.detectLogLevel('INFO', '❌ NAK: TEST'), 'ERROR');
+assert.strictEqual(sandbox.detectLogLevel('INFO', '[ROUTING_DEBUG] test'), 'DEBUG');
+assert.strictEqual(sandbox.detectLogLevel('BOT DEBUG', 'timeout'), 'DEBUG');
+assert.strictEqual(sandbox.detectLogLevel('WARNING', 'warn'), 'WARNING');
+assert.strictEqual(sandbox.detectLogLevel('INFO', 'обычное сообщение'), 'INFO');
 assert.ok(wsClientSource.includes('syncPendingDeliveryStatuses'),
   'websocket client misses delivery status re-sync after reconnect');
 assert.ok(wsClientSource.includes('loadMessages()'),

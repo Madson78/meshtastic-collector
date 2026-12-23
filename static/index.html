@@ -726,7 +726,16 @@
         <div class="panel" id="panel-log">
             <div class="chat-header">
                 <span>📋 ЛОГ СИСТЕМЫ</span>
-                <div style="display: flex; gap: 8px;">
+                <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+                    <label for="log-level-filter" style="font-size: 12px; color: #9ca3af;">Уровень:</label>
+                    <select id="log-level-filter" class="log-level-select" title="Уровень логирования" onchange="setLogLevelFilter(this.value)">
+                        <option value="ALL">Все уровни</option>
+                        <option value="DEBUG">DEBUG</option>
+                        <option value="INFO">INFO</option>
+                        <option value="WARNING">WARNING</option>
+                        <option value="ERROR">ERROR</option>
+                        <option value="CRITICAL">CRITICAL</option>
+                    </select>
                     <button class="btn-secondary" onclick="clearLogs()" style="font-size: 12px;">🗑️ Очистить</button>
                     <button class="btn-secondary" onclick="toggleAutoScroll()" id="auto-scroll-btn" style="font-size: 12px;">📌 Автоскролл: Вкл</button>
                 </div>

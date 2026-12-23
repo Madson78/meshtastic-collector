@@ -2343,8 +2343,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                 reply_id, hop_limit = None, None
             if not text:
                 return self._json({'ok': False, 'error': 'empty'}, 400)
-            if len(text) > 200:
-                return self._json({'ok': False, 'error': 'Text too long (max 200 chars)'}, 400)
+            if len(text.encode('utf-8')) > 200:
+                return self._json({'ok': False, 'error': 'Text too long (max 200 bytes UTF-8)'}, 400)
             if send_text_with_ack_func:
                 # Не держим HTTP слишком долго, но даём очереди шанс отправить.
                 # 10с покрывает несколько сообщений при интервале 2с.

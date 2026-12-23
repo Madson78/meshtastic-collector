@@ -120,6 +120,15 @@ class QueuedMessageTimestampTests(unittest.TestCase):
         self.assertIsNotNone(row)
         self.assertGreaterEqual(row[0], before)
 
+    def test_utf8_byte_limit(self):
+        # 100 кириллических символов = 200 байт UTF-8: допустимо.
+        ok_result = collector._send_text_now('я' * 100, 'broadcast', want_ack=False)
+        self.assertTrue(ok_result.get('ok'))
+        # 101 символ = 202 байта: должно быть отклонено.
+        too_long = collector._send_text_now('я' * 101, 'broadcast', want_ack=False)
+        self.assertFalse(too_long.get('ok'))
+        self.assertIn('200 bytes', too_long.get('error', ''))
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

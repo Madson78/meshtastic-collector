@@ -17,7 +17,7 @@ function initMessageLengthCounter() {
     }
     
     const updateCounter = () => {
-        let len = input.value.length;
+        const len = utf8ByteLength(input.value);
         let color = '#6b7280';
         if (len > MAX_MESSAGE_LENGTH) {
             color = '#f87171';
@@ -33,7 +33,7 @@ function initMessageLengthCounter() {
             input.style.background = '#1a2030';
         }
         
-        counterDiv.innerHTML = `<span style="color: ${color}">${len}</span> / ${MAX_MESSAGE_LENGTH} символов`;
+        counterDiv.innerHTML = `<span style="color: ${color}">${len}</span> / ${MAX_MESSAGE_LENGTH} байт`;
         
         if (len > MAX_MESSAGE_LENGTH) {
             counterDiv.innerHTML += ' <span style="color: #f87171;">⚠️ превышен лимит</span>';
