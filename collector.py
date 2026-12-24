@@ -339,9 +339,10 @@ def load_or_generate_api_key():
             API_KEY = secrets.token_urlsafe(32)
             with open(API_KEY_FILE, 'w') as f:
                 f.write(API_KEY)
-            print(f"✅ Сгенерирован новый API ключ: {API_KEY}")
-            print(f"   Сохранен в {API_KEY_FILE}")
-            print(f"   Для доступа к API используйте заголовок: Authorization: Bearer {API_KEY}")
+            # Не выводим сам ключ в лог: вывод перехватывается и сохраняется
+            # в файлы логов, а секреты не должны в них попадать.
+            print(f"✅ Сгенерирован новый API ключ (сохранён в {API_KEY_FILE})")
+            print("   Для доступа к API используйте заголовок: Authorization: Bearer <ключ из файла>")
     except Exception as e:
         print(f"⚠️ Ошибка с API ключом: {e}")
         API_KEY = None
@@ -740,6 +741,27 @@ def get_actual_hops(packet: Dict[str, Any]) -> int:
     return 0
 
 
+def extract_packet_relay_node(packet: Dict[str, Any]):
+    """Младший байт ID узла, ретранслировавшего пакет (None, если нет данных)."""
+    raw = packet.get('relayNode')
+    if raw is None or raw == '':
+        return None
+    try:
+        relay = int(raw) & 0xFF
+    except (TypeError, ValueError):
+        return None
+    return relay or None
+
+
+def update_node_via_mqtt(node_id, via_mqtt):
+    """Сохраняет признак «узел последний раз услышан через MQTT»."""
+    if not node_id or via_mqtt is None:
+        return
+    with get_db() as cur:
+        cur.execute("UPDATE nodes SET via_mqtt = ? WHERE node_id = ?",
+                    (1 if via_mqtt else 0, node_id))
+
+
 def validate_channel_index(channel: int) -> bool:
     return 0 <= channel <= MAX_CHANNEL_INDEX
 
@@ -845,8 +867,15 @@ def init_db():
             pressure REAL DEFAULT NULL,
             snr REAL DEFAULT NULL,
             hops_away INTEGER DEFAULT NULL,
-            has_hops_away INTEGER DEFAULT 0
+            has_hops_away INTEGER DEFAULT 0,
+            via_mqtt INTEGER DEFAULT 0
         )""")
+        
+        # 2.8.5: узел последний раз услышан через MQTT (NodeInfo.viaMqtt).
+        try:
+            cursor.execute("ALTER TABLE nodes ADD COLUMN via_mqtt INTEGER DEFAULT 0")
+        except Exception:
+            pass
         
         try:
             cursor.execute("ALTER TABLE nodes ADD COLUMN temp_name INTEGER DEFAULT 0")
@@ -892,13 +921,15 @@ def init_db():
         cursor.execute("""CREATE TABLE IF NOT EXISTS packets (
             id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, from_id TEXT, to_id TEXT,
             portnum TEXT, hops_away INTEGER, snr REAL, rssi INTEGER, raw TEXT,
-            signature TEXT, ack_proof TEXT, pki_encrypted INTEGER DEFAULT 0)""")
+            signature TEXT, ack_proof TEXT, pki_encrypted INTEGER DEFAULT 0,
+            relay_node INTEGER DEFAULT NULL)""")
 
         # 2.8: XEdDSA-подпись пакета, ack_proof в ACK/NAK и признак PKI-шифрования.
         for column, ddl in (
             ('signature', "ALTER TABLE packets ADD COLUMN signature TEXT"),
             ('ack_proof', "ALTER TABLE packets ADD COLUMN ack_proof TEXT"),
             ('pki_encrypted', "ALTER TABLE packets ADD COLUMN pki_encrypted INTEGER DEFAULT 0"),
+            ('relay_node', "ALTER TABLE packets ADD COLUMN relay_node INTEGER DEFAULT NULL"),
         ):
             try:
                 cursor.execute(ddl)
@@ -951,10 +982,14 @@ def init_db():
             text TEXT, outgoing INTEGER DEFAULT 0, hops_away INTEGER DEFAULT 0, 
             channel INTEGER DEFAULT 0, packet_id INTEGER DEFAULT 0,
             delivery_status TEXT DEFAULT 'SENT', error_reason TEXT DEFAULT NULL,
-            reply_id INTEGER DEFAULT NULL)""")
+            reply_id INTEGER DEFAULT NULL, relay_node INTEGER DEFAULT NULL)""")
 
         try:
             cursor.execute("ALTER TABLE messages ADD COLUMN reply_id INTEGER DEFAULT NULL")
+        except Exception:
+            pass
+        try:
+            cursor.execute("ALTER TABLE messages ADD COLUMN relay_node INTEGER DEFAULT NULL")
         except Exception:
             pass
         
@@ -1817,6 +1852,10 @@ def onReceive(packet, interface):
     signature = security['signature']
     ack_proof = security['ack_proof']
     pki_encrypted = 1 if security['pki_encrypted'] else 0
+    # 2.8.5: младший байт ID ретранслятора и признак приёма через MQTT.
+    relay_node = extract_packet_relay_node(packet)
+    if packet.get('viaMqtt') and from_id:
+        update_node_via_mqtt(from_id, True)
 
     if from_id:
         update_node_last_seen(from_id, packet.get('rxTime'))
@@ -1831,13 +1870,13 @@ def onReceive(packet, interface):
     new_message_payload = None
     with get_db() as cur:
         cur.execute("""INSERT INTO packets
-            (ts,from_id,to_id,portnum,hops_away,snr,rssi,raw,signature,ack_proof,pki_encrypted)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (ts,from_id,to_id,portnum,hops_away,snr,rssi,raw,signature,ack_proof,pki_encrypted,relay_node)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
             (ts, from_id, to_id, portnum,
              actual_hops,
              packet.get('rxSnr'), packet.get('rxRssi'),
              json.dumps(make_json_safe(packet)),
-             signature or None, ack_proof or None, pki_encrypted))
+             signature or None, ack_proof or None, pki_encrypted, relay_node))
 
         if portnum == 'TEXT_MESSAGE_APP':
             text = decoded.get('text', '')
@@ -1850,10 +1889,10 @@ def onReceive(packet, interface):
                 display_to_id = to_id
             
             cur.execute("""
-                INSERT INTO messages (ts,from_id,to_id,text,outgoing,hops_away,channel,packet_id,delivery_status,reply_id)
-                VALUES (?,?,?,?,?,?,?,?,?,?)
+                INSERT INTO messages (ts,from_id,to_id,text,outgoing,hops_away,channel,packet_id,delivery_status,reply_id,relay_node)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?)
             """, (ts, from_id, display_to_id, text, 0, actual_hops, channel, packet_id, 'DELIVERED',
-                   decoded.get('replyId') or (decoded.get('data') or {}).get('replyId')))
+                   decoded.get('replyId') or (decoded.get('data') or {}).get('replyId'), relay_node))
             
             hops_text = get_hops_text(actual_hops)
             from_name = get_name(from_id) if from_id else "?"
@@ -1876,7 +1915,8 @@ def onReceive(packet, interface):
                 'from_name': from_name,
                 'packet_id': packet_id,
                 'reply_id': decoded.get('replyId') or (decoded.get('data') or {}).get('replyId'),
-                'delivery_status': 'DELIVERED'
+                'delivery_status': 'DELIVERED',
+                'relay_node': relay_node
             }
 
         elif portnum == 'POSITION_APP':
@@ -2028,6 +2068,10 @@ def onReceive(packet, interface):
                         ack_nak.on_ack_nak(packet)
                     except Exception as e:
                         print(f"[ACK/NAK ERROR] routing dispatch: {e}")
+                    # 2.8.5: ретранслятор ACK для исходящего сообщения.
+                    if relay_node is not None and request_id:
+                        cur.execute("UPDATE messages SET relay_node = ? WHERE packet_id = ? AND outgoing = 1",
+                                    (relay_node, request_id))
             trace_module.process_packet(packet, ts, from_id, to_id, decoded, cur)
 
         else:
@@ -2108,7 +2152,10 @@ def onConnection(interface, topic=pub.AUTO_TOPIC):
                     INSERT OR IGNORE INTO certificates (node_id, valid, status, public_key, first_seen, last_seen, key_changed)
                     VALUES (?, 0, 'none', NULL, ?, ?, 0)
                 """, (nid, now(), now()))
-            
+
+            cur.execute("UPDATE nodes SET via_mqtt = ? WHERE node_id = ?",
+                        (1 if n.get('viaMqtt') else 0, nid))
+
             pos = n.get('position', {})
             if (pos.get('latitude') is not None and pos.get('longitude') is not None
                     and not (pos.get('latitude') == 0 and pos.get('longitude') == 0)

@@ -167,7 +167,9 @@ async function loadMessages() {
         const showSender = !isPrivateChat;
         
         messageById = {};
+        const detailsStore = typeof messageDetailsById !== 'undefined' ? messageDetailsById : (window.messageDetailsById = {});
         box.innerHTML = msgs.map(m => {
+            detailsStore[m.id] = m;
             const out = m.outgoing === 1 || m.from_id === myId;
             const senderName = out ? 'Я' : getFullDisplayName(m.from_id);
             if (m.packet_id) {
@@ -197,6 +199,7 @@ async function loadMessages() {
             
             const onclickAttr = !out ? `onclick="setReply({from_id:'${escapeJsString(m.from_id)}', fromName:'${escapeJsString(senderName)}', text:'${escapeJsString(m.text)}', packetId:'${escapeJsString(String(m.packet_id || ''))}', toId:currentDest})"` : '';
             const packetIdAttr = m.packet_id ? `data-packet-id="${m.packet_id}"` : '';
+            const detailsBtn = `<button type="button" class="msg-details-btn" title="Детали сообщения" onclick="event.stopPropagation(); showMessageDetails('${escapeJsString(String(m.id))}')">ℹ️</button>`;
             
             return `<div class="msg ${out ? 'outgoing' : 'incoming'}" ${packetIdAttr} ${onclickAttr}>
                 ${showSender && !out ? `<div class="msg-sender">${escapeHtml(senderName)}</div>` : ''}
@@ -206,6 +209,7 @@ async function loadMessages() {
                     <span>${formatDateTime(m.ts)}</span>
                     ${hopsBadge}
                     ${statusHtml}
+                    ${detailsBtn}
                 </div>
             </div>`;
         }).join('');

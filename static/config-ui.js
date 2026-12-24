@@ -66,7 +66,7 @@ async function loadMyConfig() {
                 <div class="config-section-title">📍 МЕСТОПОЛОЖЕНИЕ</div>
                 <table class="config-table">
                     <tr><td class="config-label">Координаты:</td><td class="config-value">${escapeHtml(locationStr)}</td></tr>
-                    <tr><td class="config-label">Высота:</td><td class="config-value">${config.location?.altitude ? config.location.altitude + ' м' : '—'}</td></tr>
+                    <tr><td class="config-label">Высота:</td><td class="config-value">${hasNodeValue(config.location?.altitude) ? config.location.altitude + ' м' : '—'}</td></tr>
                 </table>
             </div>
         `;

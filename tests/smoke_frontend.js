@@ -81,6 +81,12 @@ assert.ok(fs.readFileSync(path.join(root, 'app-input.js'), 'utf8').includes('б�
   'message length counter must show bytes');
 assert.ok(fs.readFileSync(path.join(root, 'app-chat.js'), 'utf8').includes('utf8ByteLength'),
   'sendMsg must check UTF-8 byte length');
+assert.strictEqual(sandbox.hasNodeValue(0), true);
+assert.strictEqual(sandbox.hasNodeValue(null), false);
+assert.strictEqual(sandbox.formatNodeMetric(0, 1, '%'), '0.0%');
+assert.strictEqual(sandbox.formatNodeMetric(null, 1, '%'), '—');
+assert.ok(!fs.readFileSync(path.join(root, 'app-node-details.js'), 'utf8').includes('telemetry.humidity ?'),
+  'zero telemetry values must not be treated as missing');
 assert.strictEqual(sandbox.formatDateTime('2026-12-09T18:00:00'), '18.00.00 09.12.2026');
 assert.strictEqual(sandbox.formatDateTime('2026-12-09 18:00:05'), '18.00.05 09.12.2026');
 assert.strictEqual(sandbox.formatDateTime('18.00.00 09.12.2026'), '18.00.00 09.12.2026');
@@ -243,4 +249,31 @@ assert.ok(html.includes('📶 Маяк'), 'page misses beacon tab');
 assert.strictEqual(typeof sandbox.refreshBeacons, 'function', 'refreshBeacons missing');
 assert.strictEqual(typeof sandbox.clearBeacons, 'function', 'clearBeacons missing');
 assert.strictEqual(typeof sandbox.onBeaconTabShown, 'function', 'onBeaconTabShown missing');
+// ---- Ретранслятор, MQTT-хопы и состояния traceroute ----
+assert.strictEqual(typeof sandbox.relayNodeLabel, 'function', 'relayNodeLabel missing');
+assert.strictEqual(typeof sandbox.showMessageDetails, 'function', 'showMessageDetails missing');
+assert.strictEqual(typeof sandbox.formatTracerouteHop, 'function', 'formatTracerouteHop missing');
+assert.strictEqual(typeof sandbox.tracerouteStateBadge, 'function', 'tracerouteStateBadge missing');
+assert.strictEqual(sandbox.relayNodeLabel(0x5A, [
+  { id: '!aabbcc5a', longName: 'Реле', lastHeard: '2026-12-23T10:00:00', hopsAway: 1 },
+  { id: '!aabbcc5a', longName: 'Дубликат', lastHeard: '2026-12-23T09:00:00', hopsAway: 2 }
+], '!11223344'), 'Реле (0x5A)');
+assert.strictEqual(sandbox.relayNodeLabel(0x5A, [], '!11223344'), '0x5A');
+assert.strictEqual(sandbox.relayNodeLabel(null, [], '!11223344'), null);
+assert.strictEqual(sandbox.formatTracerouteHop('!ffffffff').html.includes('Неизвестный хоп'), true);
+assert.strictEqual(sandbox.formatTracerouteHop('!ffffffff').viaMqtt, false);
+sandbox.nodeDetails = { '!aabbccdd': { shortName: 'MQTT', viaMqtt: true } };
+sandbox.allNodes = [{ id: '!aabbccdd', shortName: 'MQTT', viaMqtt: true }];
+const mqttHop = sandbox.formatTracerouteHop('!aabbccdd');
+assert.strictEqual(mqttHop.viaMqtt, true);
+assert.ok(mqttHop.html.includes('(MQTT)') && mqttHop.html.includes('mqtt-hop'));
+assert.strictEqual(sandbox.tracerouteStateBadge({ state: 'waiting' }, -1, -1).state, 'waiting');
+assert.strictEqual(sandbox.tracerouteStateBadge({ state: 'no_response' }, -1, -1).state, 'no_response');
+assert.ok(html.includes('id="send-traceroute-btn"'), 'traceroute button misses cooldown id');
+assert.ok(html.includes('<th>Состояние</th>'), 'traceroute table misses state column');
+assert.ok(fs.readFileSync(path.join(root, 'app-chat.js'), 'utf8').includes('msg-details-btn'),
+  'chat messages miss details button');
+assert.ok(fs.readFileSync(path.join(root, 'app-message-status.js'), 'utf8').includes('ACK ретранслирован'),
+  'message details miss outgoing relay label');
+
 console.log(`FRONTEND OK: загружено ${scripts.length} скриптов, функции на месте`);

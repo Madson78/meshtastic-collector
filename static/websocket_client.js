@@ -164,6 +164,7 @@ function updateSingleNode(nodeData) {
     if (nodeData.longitude !== undefined) window.nodeDetails[nodeId].longitude = nodeData.longitude;
     if (nodeData.altitude !== undefined) window.nodeDetails[nodeId].altitude = nodeData.altitude;
     if (nodeData.hops_away !== undefined) window.nodeDetails[nodeId].hopsAway = nodeData.hops_away;
+    if (nodeData.via_mqtt !== undefined) window.nodeDetails[nodeId].viaMqtt = !!nodeData.via_mqtt;
     
     // Обновляем телеметрию
     if (typeof window.updateNodeTelemetry === 'function') {

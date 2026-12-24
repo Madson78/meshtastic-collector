@@ -504,8 +504,8 @@ function sortNodes(nodes, field, direction) {
                 bVal = (b.hwModel || '').toLowerCase();
                 break;
             case 'coords':
-                aVal = (a.latitude && a.longitude) ? `${a.latitude},${a.longitude}` : '';
-                bVal = (b.latitude && b.longitude) ? `${b.latitude},${b.longitude}` : '';
+                aVal = (hasNodeValue(a.latitude) && hasNodeValue(a.longitude)) ? `${a.latitude},${a.longitude}` : '';
+                bVal = (hasNodeValue(b.latitude) && hasNodeValue(b.longitude)) ? `${b.latitude},${b.longitude}` : '';
                 break;
             case 'battery':
                 aVal = a.batteryLevel !== undefined ? a.batteryLevel : (a.voltage !== undefined ? a.voltage : -1);
@@ -567,7 +567,7 @@ function updateNodeInTable(nodeId) {
     const shortName = node.shortName || (nodeId ? nodeId.slice(-4) : '????');
     const displayName = node.longName ? `${node.longName} (${shortName})` : nodeId;
     const role = node.role || 'CLIENT';
-    const coords = (node.latitude && node.longitude) ? `${node.latitude.toFixed(5)}°, ${node.longitude.toFixed(5)}°` : '—';
+    const coords = (hasNodeValue(node.latitude) && hasNodeValue(node.longitude)) ? `${Number(node.latitude).toFixed(5)}°, ${Number(node.longitude).toFixed(5)}°` : '—';
     
     const batteryHtml = typeof window.getBatteryHtml === 'function' ? window.getBatteryHtml(node) : '—';
     const tempHtml = typeof window.getTemperatureHtml === 'function' ? window.getTemperatureHtml(node) : '—';
@@ -649,7 +649,7 @@ function updateNodesTable() {
             const shortName = n.shortName || (n.id ? n.id.slice(-4) : '????');
             const displayName = n.longName ? `${n.longName} (${shortName})` : n.id;
             const role = n.role || 'CLIENT';
-            const coords = (n.latitude && n.longitude) ? `${n.latitude.toFixed(5)}°, ${n.longitude.toFixed(5)}°` : '—';
+            const coords = (hasNodeValue(n.latitude) && hasNodeValue(n.longitude)) ? `${Number(n.latitude).toFixed(5)}°, ${Number(n.longitude).toFixed(5)}°` : '—';
             
             const batteryHtml = typeof window.getBatteryHtml === 'function' 
                 ? window.getBatteryHtml(n) 

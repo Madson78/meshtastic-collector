@@ -37,6 +37,7 @@ let nodeTelemetryHistory = {};
 let currentActiveChatId = localStorage.getItem('activeChatId') || 'broadcast';
 let restoreScheduled = false;
 let messageById = {};
+let messageDetailsById = {};
 
 function getReplyQuoteHtml(replyId) {
     if (!replyId) return '';
@@ -65,6 +66,7 @@ function syncGlobals() {
     window.unreadCounts = unreadCounts;
     window.hideOffline = hideOffline;
     window.lastPrivateTimes = lastPrivateTimes;
+    window.messageDetailsById = messageDetailsById;
 }
 
 function updateGlobals() {

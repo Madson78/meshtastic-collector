@@ -177,5 +177,20 @@ class AckRoutingTests(unittest.TestCase):
         self.assertEqual(status, 'IMPLICIT_ACK')
 
 
+    def test_timeout_does_not_downgrade_delivered_message(self):
+        self.conn.execute(
+            "INSERT INTO messages (ts, from_id, to_id, text, outgoing, packet_id, delivery_status) "
+            "VALUES ('2026-12-23 10:00:00', '!5139b29b', '!00a0f5f7', 'hi', 1, 777, 'DELIVERED')"
+        )
+        self.conn.commit()
+        changed = ack_nak.update_message_status_in_db(
+            packet_id=777, status='TIMEOUT', error_reason='No ACK received'
+        )
+        self.assertFalse(changed)
+        status = self.conn.execute(
+            "SELECT delivery_status FROM messages WHERE packet_id=777"
+        ).fetchone()[0]
+        self.assertEqual(status, 'DELIVERED')
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

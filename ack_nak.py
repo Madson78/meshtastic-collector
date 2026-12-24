@@ -248,11 +248,20 @@ def update_message_status_in_db(packet_id: int, status: str, error_reason: str =
     try:
         with db_lock if db_lock else threading.RLock():
             cursor = conn.cursor()
-            cursor.execute("""
-                UPDATE messages 
-                SET delivery_status = ?, error_reason = ?
-                WHERE packet_id = ?
-            """, (status, error_reason, packet_id))
+            if status == 'TIMEOUT':
+                # Подтверждённое сообщение не должно понижаться до TIMEOUT,
+                # если ретраи/таймаут сработали уже после доставки.
+                cursor.execute("""
+                    UPDATE messages 
+                    SET delivery_status = ?, error_reason = ?
+                    WHERE packet_id = ? AND delivery_status NOT IN ('ACK', 'DELIVERED')
+                """, (status, error_reason, packet_id))
+            else:
+                cursor.execute("""
+                    UPDATE messages 
+                    SET delivery_status = ?, error_reason = ?
+                    WHERE packet_id = ?
+                """, (status, error_reason, packet_id))
             conn.commit()
             
             if debug_packets and cursor.rowcount > 0:
@@ -560,13 +569,14 @@ def check_timeout_pending_acks() -> int:
                       f"(оставлен статус IMPLICIT_ACK)")
                 continue
             if removed:
-                # Обновляем статус в БД
-                update_message_status_in_db(
+                # Обновляем статус в БД (доставленные сообщения не понижаем)
+                if not update_message_status_in_db(
                     packet_id=removed.get('packet_id'),
                     status='TIMEOUT',
                     error_reason=f'No ACK received within {timeout_seconds}s'
-                )
-                
+                ):
+                    continue
+
                 with _stats_lock:
                     _ack_stats['timeouts'] += 1
                     _ack_stats['pending'] = len(_pending_acks)

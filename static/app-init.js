@@ -150,6 +150,7 @@ window.refreshLogScroll = refreshLogScroll;
 window.setLogLevelFilter = setLogLevelFilter;
 window.initLogLevelFilter = initLogLevelFilter;
 window.detectLogLevel = detectLogLevel;
+window.showMessageDetails = showMessageDetails;
 
 window.forceRefreshNodesTable = function() {
     console.log('🔄 forceRefreshNodesTable: принудительное обновление');

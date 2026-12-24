@@ -30,6 +30,15 @@ function escapeJsString(s) {
 }
 
 /**
+ * Проверка, что числовое значение присутствует (0 — валидное значение).
+ * @param {*} value
+ * @returns {boolean}
+ */
+function hasNodeValue(value) {
+    return value !== null && value !== undefined && Number.isFinite(Number(value));
+}
+
+/**
  * Длина строки в байтах UTF-8 (лимит Meshtastic считается в байтах).
  * @param {string} s - строка
  * @returns {number} количество байт UTF-8
@@ -352,8 +361,67 @@ function deliveryStatusView(status, errorReason) {
 }
 
 /**
+ * Подпись узла-ретранслятора по младшему байту MeshPacket.relayNode.
+ * Точный ID ретранслятора неизвестен, поэтому имя подбирается как лучшая
+ * догадка по NodeDB: (node.num & 0xFF) == relay, не своя нода, lastHeard != 0,
+ * сортировка по hopsAway (неизвестные — в конце), затем по lastHeard (новее выше).
+ */
+function relayNodeLabel(relayNode, nodes, myId) {
+    if (relayNode === null || relayNode === undefined || relayNode === '') return null;
+    const relay = Number(relayNode) & 0xFF;
+    if (!relay) return null;
+    const hex = '0x' + relay.toString(16).toUpperCase().padStart(2, '0');
+
+    let list;
+    if (Array.isArray(nodes)) {
+        list = nodes;
+    } else if (nodes && typeof nodes === 'object') {
+        list = Object.keys(nodes).map(id => Object.assign({ id }, nodes[id]));
+    } else {
+        list = [];
+    }
+
+    const heardTime = n => {
+        const raw = n.lastHeard !== undefined ? n.lastHeard
+            : (n.lastSeen !== undefined ? n.lastSeen : n.last_seen);
+        if (raw === null || raw === undefined || raw === 0 || raw === '') return null;
+        if (typeof raw === 'number') return raw;
+        const parsed = Date.parse(raw);
+        return Number.isNaN(parsed) ? null : parsed;
+    };
+    const nodeNumber = id => {
+        const s = String(id || '').trim().toLowerCase();
+        if (/^!?[0-9a-f]+$/.test(s)) {
+            return parseInt(s.replace(/^!/, ''), 16) >>> 0;
+        }
+        return null;
+    };
+
+    const candidates = list.filter(n => {
+        const id = n.id || n.node_id;
+        if (!id || String(id).toLowerCase() === String(myId || '').toLowerCase()) return false;
+        const num = nodeNumber(id);
+        if (num === null || (num & 0xFF) !== relay) return false;
+        return heardTime(n) !== null;
+    }).map(n => ({
+        id: n.id || n.node_id,
+        name: n.longName || n.long_name || n.shortName || n.short_name || (n.id || n.node_id),
+        hops: hasNodeValue(n.hopsAway !== undefined ? n.hopsAway : n.hops_away)
+            && (n.hopsAway !== undefined ? n.hopsAway : n.hops_away) >= 0
+            ? (n.hopsAway !== undefined ? n.hopsAway : n.hops_away)
+            : Number.MAX_SAFE_INTEGER,
+        heard: heardTime(n) || 0
+    }));
+
+    candidates.sort((a, b) => (a.hops - b.hops) || (b.heard - a.heard));
+    const best = candidates[0];
+    return best ? `${best.name} (${hex})` : hex;
+}
+
+/**
  * Делает функции доступными глобально для использования из других скриптов и HTML
  */
+window.hasNodeValue = hasNodeValue;
 window.escapeHtml = escapeHtml;
 window.ago = ago;
 window.isOnline = isOnline;
@@ -367,6 +435,7 @@ window.getCurrentDestination = getCurrentDestination;
 window.getChannelName = getChannelName;
 window.formatDateTime = formatDateTime;
 window.deliveryStatusView = deliveryStatusView;
+window.relayNodeLabel = relayNodeLabel;
 window.formatUnixTime = formatUnixTime;
 window.truncateText = truncateText;
 window.copyToClipboard = copyToClipboard;

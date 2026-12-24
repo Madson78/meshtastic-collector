@@ -1,5 +1,12 @@
 // ==================== Детальная карточка узла ====================
 // ==================== ДЕТАЛЬНАЯ КАРТОЧКА УЗЛА ====================
+// Нулевые значения телеметрии, SNR и координат валидны — проверяем наличие,
+// а не truthiness (аналогично исправлениям Meshtastic 2.8.5).
+function formatNodeMetric(value, digits, suffix = '') {
+    if (!hasNodeValue(value)) return '—';
+    const num = Number(value);
+    return (digits === undefined ? String(num) : num.toFixed(digits)) + suffix;
+}
 
 function renderNodeChanges(nodeId) {
     const changes = nodeChanges[nodeId]?.changes || [];
@@ -290,9 +297,9 @@ async function showNodeDetails(nodeId, event) {
                     <div class="node-details-card">
                         <div class="node-details-card-title">📍 ПОЗИЦИЯ</div>
                         <div class="node-details-card-content">
-                            <div><span class="label">Широта:</span> <span class="value">${node.latitude ? node.latitude.toFixed(6) + '°' : '—'}</span></div>
-                            <div><span class="label">Долгота:</span> <span class="value">${node.longitude ? node.longitude.toFixed(6) + '°' : '—'}</span></div>
-                            <div><span class="label">Высота:</span> <span class="value">${node.altitude ? node.altitude + ' м' : '—'}</span></div>
+                            <div><span class="label">Широта:</span> <span class="value">${formatNodeMetric(node.latitude, 6, '°')}</span></div>
+                            <div><span class="label">Долгота:</span> <span class="value">${formatNodeMetric(node.longitude, 6, '°')}</span></div>
+                            <div><span class="label">Высота:</span> <span class="value">${formatNodeMetric(node.altitude, undefined, ' м')}</span></div>
                             <div><span class="label">Хопов до узла:</span> <span class="value">${node.hopsAway !== undefined ? (node.hopsAway === 0 ? 'прямое' : node.hopsAway + ' хопов') : '—'}</span></div>
                         </div>
                     </div>
@@ -300,20 +307,20 @@ async function showNodeDetails(nodeId, event) {
                     <div class="node-details-card">
                         <div class="node-details-card-title">🔋 ТЕЛЕМЕТРИЯ</div>
                         <div class="node-details-card-content">
-                            <div><span class="label">Батарея:</span> <span class="value">${telemetry.batteryLevel ? telemetry.batteryLevel + '%' : (telemetry.voltage ? telemetry.voltage.toFixed(2) + 'V' : '—')}</span></div>
-                            <div><span class="label">Напряжение:</span> <span class="value">${telemetry.voltage ? telemetry.voltage.toFixed(2) + 'V' : '—'}</span></div>
-                            <div><span class="label">Channel Util:</span> <span class="value">${telemetry.channelUtilization ? telemetry.channelUtilization.toFixed(1) + '%' : '—'}</span></div>
-                            <div><span class="label">Air Util TX:</span> <span class="value">${telemetry.airUtilTx ? telemetry.airUtilTx.toFixed(1) + '%' : '—'}</span></div>
-                            <div><span class="label">Uptime:</span> <span class="value">${typeof window.formatUptime === 'function' && telemetry.uptimeSeconds ? window.formatUptime(telemetry.uptimeSeconds) : '—'}</span></div>
+                            <div><span class="label">Батарея:</span> <span class="value">${hasNodeValue(telemetry.batteryLevel) ? formatNodeMetric(telemetry.batteryLevel, undefined, '%') : formatNodeMetric(telemetry.voltage, 2, 'V')}</span></div>
+                            <div><span class="label">Напряжение:</span> <span class="value">${formatNodeMetric(telemetry.voltage, 2, 'V')}</span></div>
+                            <div><span class="label">Channel Util:</span> <span class="value">${formatNodeMetric(telemetry.channelUtilization, 1, '%')}</span></div>
+                            <div><span class="label">Air Util TX:</span> <span class="value">${formatNodeMetric(telemetry.airUtilTx, 1, '%')}</span></div>
+                            <div><span class="label">Uptime:</span> <span class="value">${typeof window.formatUptime === 'function' && hasNodeValue(telemetry.uptimeSeconds) ? window.formatUptime(telemetry.uptimeSeconds) : '—'}</span></div>
                         </div>
                     </div>
                     
                     <div class="node-details-card">
                         <div class="node-details-card-title">📶 КАЧЕСТВО СВЯЗИ</div>
                         <div class="node-details-card-content">
-                            <div><span class="label">SNR:</span> <span class="value">${telemetry.snr ? telemetry.snr.toFixed(1) + ' dB' : '—'}</span></div>
-                            <div><span class="label">RSSI:</span> <span class="value">${telemetry.rssi ? telemetry.rssi + ' dBm' : '—'}</span></div>
-                            <div><span class="label">Hop Start/Limit:</span> <span class="value">${telemetry.hopStart || '?'}/${telemetry.hopLimit || '?'}</span></div>
+                            <div><span class="label">SNR:</span> <span class="value">${formatNodeMetric(telemetry.snr, 1, ' dB')}</span></div>
+                            <div><span class="label">RSSI:</span> <span class="value">${formatNodeMetric(telemetry.rssi, undefined, ' dBm')}</span></div>
+                            <div><span class="label">Hop Start/Limit:</span> <span class="value">${hasNodeValue(telemetry.hopStart) ? telemetry.hopStart : '?'}/${hasNodeValue(telemetry.hopLimit) ? telemetry.hopLimit : '?'}</span></div>
                         </div>
                     </div>
                 </div>
@@ -321,9 +328,9 @@ async function showNodeDetails(nodeId, event) {
                 <div class="node-details-card">
                     <div class="node-details-card-title">🌡️ ОКРУЖЕНИЕ</div>
                     <div class="node-details-card-content">
-                        <div><span class="label">Температура:</span> <span class="value">${telemetry.temperature ? telemetry.temperature.toFixed(1) + '°C' : '—'}</span></div>
-                        <div><span class="label">Влажность:</span> <span class="value">${telemetry.humidity ? telemetry.humidity.toFixed(0) + '%' : '—'}</span></div>
-                        <div><span class="label">Давление:</span> <span class="value">${telemetry.pressure ? telemetry.pressure.toFixed(0) + ' hPa' : '—'}</span></div>
+                        <div><span class="label">Температура:</span> <span class="value">${formatNodeMetric(telemetry.temperature, 1, '°C')}</span></div>
+                        <div><span class="label">Влажность:</span> <span class="value">${formatNodeMetric(telemetry.humidity, 0, '%')}</span></div>
+                        <div><span class="label">Давление:</span> <span class="value">${formatNodeMetric(telemetry.pressure, 0, ' hPa')}</span></div>
                     </div>
                 </div>
                 

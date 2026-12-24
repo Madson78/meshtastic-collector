@@ -221,6 +221,35 @@ class NodeUtilsTests(unittest.TestCase):
         })
 
 
+    def test_format_node_info_keeps_zero_metrics(self):
+        info = {
+            'id': '!12345678',
+            'deviceMetrics': {
+                'batteryLevel': 0, 'voltage': 0,
+                'channelUtilization': 0, 'airUtilTx': 0,
+            },
+            'environmentMetrics': {
+                'temperature': 0, 'relativeHumidity': 0, 'barometricPressure': 0,
+            },
+            'rxSnr': 0, 'rxRssi': 0,
+        }
+        formatted = node_utils.format_node_info_for_display(info)
+        self.assertEqual(formatted['snr'], 0)
+        self.assertEqual(formatted['rssi'], 0)
+        self.assertEqual(formatted['voltage'], 0)
+        self.assertEqual(formatted['channel_utilization'], 0)
+        self.assertEqual(formatted['air_util_tx'], 0)
+        self.assertEqual(formatted['temperature'], 0)
+        self.assertEqual(formatted['humidity'], 0)
+        self.assertEqual(formatted['pressure'], 0)
+        self.assertEqual(formatted['battery_level'], 0)
+        # Отсутствующие поля остаются None.
+        empty = node_utils.format_node_info_for_display({'id': '!12345678'})
+        self.assertIsNone(empty['snr'])
+        self.assertIsNone(empty['humidity'])
+        self.assertIsNone(empty['voltage'])
+
+
 class NodeIdentityMergeTests(unittest.TestCase):
     KEY = 'JYGxM6wd25hHCF6dVQwv6xEss2W87R6iI+50vsphGEw='
 

@@ -113,9 +113,10 @@ async function loadNodes() {
                 longitude: n.longitude,
                 altitude: n.altitude,
                 firmwareVersion: n.firmwareVersion,
-                hopsAway: n.hopsAway
+                hopsAway: n.hopsAway,
+                viaMqtt: !!n.viaMqtt
             };
-            if (n.latitude && n.longitude) {
+            if (hasNodeValue(n.latitude) && hasNodeValue(n.longitude)) {
                 nodePositions[n.id] = { lat: n.latitude, lon: n.longitude };
             }
             

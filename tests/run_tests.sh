@@ -74,6 +74,10 @@ echo "== Тесты формата времени в логах =="
 
 echo "== Тесты времени traceroute бота =="
 "$PY" tests/test_bot_traceroute_time.py
+echo "== Тесты исправлений v2.8.5 =="
+"$PY" tests/test_v285_fixes.py
+echo "== Тесты ретранслятора, MQTT и состояний traceroute =="
+"$PY" tests/test_relay_mqtt.py
 
 echo "== Frontend smoke =="
 if command -v node >/dev/null 2>&1; then

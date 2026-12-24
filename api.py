@@ -276,6 +276,7 @@ def ensure_extra_columns(conn):
             ('favorite', "ALTER TABLE nodes ADD COLUMN favorite INTEGER DEFAULT 0"),
             ('ignored', "ALTER TABLE nodes ADD COLUMN ignored INTEGER DEFAULT 0"),
             ('last_heard', "ALTER TABLE nodes ADD COLUMN last_heard INTEGER DEFAULT NULL"),
+            ('via_mqtt', "ALTER TABLE nodes ADD COLUMN via_mqtt INTEGER DEFAULT 0"),
         ):
             if column not in columns:
                 conn.execute(ddl)
@@ -284,6 +285,19 @@ def ensure_extra_columns(conn):
         conn.commit()
     except Exception as e:
         print(f"[API ERROR] ensure_extra_columns: {e}")
+
+
+def ensure_message_columns(conn):
+    """Добавляет поле relay_node в старые БД."""
+    if not conn:
+        return
+    try:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
+        if columns and 'relay_node' not in columns:
+            conn.execute("ALTER TABLE messages ADD COLUMN relay_node INTEGER DEFAULT NULL")
+            conn.commit()
+    except Exception as e:
+        print(f"[API ERROR] ensure_message_columns: {e}")
 
 
 def ensure_packet_columns(conn):
@@ -299,6 +313,8 @@ def ensure_packet_columns(conn):
                 conn.execute("ALTER TABLE packets ADD COLUMN ack_proof TEXT")
             if 'pki_encrypted' not in columns:
                 conn.execute("ALTER TABLE packets ADD COLUMN pki_encrypted INTEGER DEFAULT 0")
+            if 'relay_node' not in columns:
+                conn.execute("ALTER TABLE packets ADD COLUMN relay_node INTEGER DEFAULT NULL")
             conn.commit()
     except Exception as e:
         print(f"[API ERROR] ensure_packet_columns: {e}")
@@ -900,7 +916,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                        n.last_heard, n.firmware_version, n.public_key, n.latitude, n.longitude, n.altitude,
                        n.battery_level, n.voltage, n.channel_utilization, n.air_util_tx,
                        n.temperature, n.humidity, n.pressure,                        n.snr, n.hops_away, n.has_hops_away,
-                       n.uptime_seconds, n.first_seen, n.favorite, n.ignored
+                       n.uptime_seconds, n.first_seen, n.favorite, n.ignored, n.via_mqtt
                 FROM nodes n WHERE n.node_id IS NOT NULL AND n.node_id != ''
                 ORDER BY n.last_seen DESC
             """)
@@ -937,7 +953,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                     'uptimeSeconds': row[22],
                     'firstSeen': row[23],
                     'favorite': bool(row[24]) if len(row) > 24 else False,
-                    'ignored': bool(row[25]) if len(row) > 25 else False
+                    'ignored': bool(row[25]) if len(row) > 25 else False,
+                    'viaMqtt': bool(row[26]) if len(row) > 26 else False
                 })
             return self._json(result)
         except Exception as e:
@@ -1085,16 +1102,18 @@ class ApiHandler(BaseHTTPRequestHandler):
         conn = get_db_connection()
         if not conn:
             return self._json([])
+        ensure_message_columns(conn)
         cursor = conn.cursor()
         cursor.execute("""
             SELECT id, ts, from_id, to_id, text, outgoing, hops_away, channel, packet_id, reply_id,
-                   delivery_status, error_reason
+                   delivery_status, error_reason, relay_node
             FROM messages WHERE channel = ? ORDER BY ts DESC LIMIT ?
         """, (parse_channel_id(channel) or 0, limit))
         result = [{'id': r[0], 'ts': r[1], 'from_id': r[2], 'to_id': r[3], 'text': r[4],
                    'outgoing': r[5], 'hops_away': r[6], 'channel': r[7],
                    'packet_id': r[8], 'reply_id': r[9],
-                   'delivery_status': r[10], 'error_reason': r[11]} for r in cursor.fetchall()]
+                   'delivery_status': r[10], 'error_reason': r[11],
+                   'relay_node': r[12]} for r in cursor.fetchall()]
         return self._json(list(reversed(result)))
     
     def _handle_traceroutes(self):
@@ -1111,14 +1130,28 @@ class ApiHandler(BaseHTTPRequestHandler):
         else:
             cursor.execute("SELECT * FROM traceroutes ORDER BY ts DESC LIMIT ?", (limit,))
         result = []
+        current_time = datetime.now()
         for row in cursor.fetchall():
             route = row[4]
             if isinstance(route, str):
                 try:
                     route = json.loads(route)
                 except Exception:
-                    pass
-            result.append({'id': row[0], 'ts': row[1], 'from_id': row[2], 'to_id': row[3], 'route': route, 'hops': row[5], 'success': row[6] if len(row) > 6 else 1})
+                    route = []
+            success = row[6] if len(row) > 6 else 1
+            has_route = bool(route)
+            if not has_route:
+                try:
+                    age = (current_time - datetime.fromisoformat(row[1])).total_seconds()
+                except (TypeError, ValueError):
+                    age = 999
+                state = 'waiting' if age < 60 else 'no_response'
+            elif success:
+                state = 'success'
+            else:
+                state = 'error'
+            result.append({'id': row[0], 'ts': row[1], 'from_id': row[2], 'to_id': row[3],
+                           'route': route, 'hops': row[5], 'success': success, 'state': state})
         return self._json(result)
     
     def _handle_myconfig(self):
@@ -1517,17 +1550,18 @@ class ApiHandler(BaseHTTPRequestHandler):
         conn = get_db_connection()
         if not conn:
             return self._json([])
+        ensure_message_columns(conn)
         cursor = conn.cursor()
         rows = cursor.execute("""
             SELECT id, ts, from_id, to_id, text, outgoing, hops_away, packet_id, reply_id,
-                   delivery_status, error_reason
+                   delivery_status, error_reason, relay_node
             FROM messages WHERE (to_id IN ('broadcast', '^all', '') OR to_id IS NULL)
               AND (channel = 0 OR channel IS NULL) ORDER BY ts DESC LIMIT ?
         """, (lim,)).fetchall()
         result = [{
             'id': r[0], 'ts': r[1], 'from_id': r[2], 'to_id': r[3], 'text': r[4],
             'outgoing': r[5], 'hops_away': r[6], 'packet_id': r[7], 'reply_id': r[8],
-            'delivery_status': r[9], 'error_reason': r[10]
+            'delivery_status': r[9], 'error_reason': r[10], 'relay_node': r[11]
         } for r in rows]
         return self._json(list(reversed(result)))
     
@@ -1539,6 +1573,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         conn = get_db_connection()
         if not conn:
             return self._json([])
+        ensure_message_columns(conn)
         cursor = conn.cursor()
         my_id = get_my_id()
         if not my_id:
@@ -1549,14 +1584,14 @@ class ApiHandler(BaseHTTPRequestHandler):
         if dest:
             cursor.execute("""
                 SELECT id, ts, from_id, to_id, text, outgoing, hops_away, packet_id, reply_id,
-                       delivery_status, error_reason
+                       delivery_status, error_reason, relay_node
                 FROM messages WHERE ((from_id=? AND to_id=?) OR (from_id=? AND to_id=?))
                   AND (channel = 0 OR channel IS NULL) ORDER BY ts DESC LIMIT ?
             """, (my_id, dest, dest, my_id, lim))
         else:
             cursor.execute("""
                 SELECT id, ts, from_id, to_id, text, outgoing, hops_away, packet_id, reply_id,
-                       delivery_status, error_reason
+                       delivery_status, error_reason, relay_node
                 FROM messages WHERE (from_id=? OR to_id=?)
                   AND to_id NOT IN ('broadcast', '^all', '')
                   AND (channel = 0 OR channel IS NULL) ORDER BY ts DESC LIMIT ?
@@ -1564,7 +1599,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         result = [{
             'id': r[0], 'ts': r[1], 'from_id': r[2], 'to_id': r[3], 'text': r[4],
             'outgoing': r[5], 'hops_away': r[6], 'packet_id': r[7], 'reply_id': r[8],
-            'delivery_status': r[9], 'error_reason': r[10]
+            'delivery_status': r[9], 'error_reason': r[10], 'relay_node': r[11]
         } for r in cursor.fetchall()]
         return self._json(list(reversed(result)))
     
@@ -2248,7 +2283,7 @@ class ApiHandler(BaseHTTPRequestHandler):
 
             sql = (
                 "SELECT id, ts, from_id, to_id, portnum, hops_away, snr, rssi, raw, "
-                "signature, ack_proof, pki_encrypted "
+                "signature, ack_proof, pki_encrypted, relay_node "
                 f"FROM packets WHERE {' AND '.join(where)} "
                 "ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?"
             )
@@ -2290,6 +2325,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     'signature': signature,
                     'ack_proof': ack_proof,
                     'pki_encrypted': pki_encrypted,
+                    'relay_node': row[12] if len(row) > 12 else None,
                     'decoded': decoded,
                     'raw': row[8] or '',
                 })

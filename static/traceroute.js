@@ -1,6 +1,42 @@
 // ==================== МОДУЛЬ TRACEROUTE ====================
 // Версия 2.1 - обновление через WebSocket и быстрое появление узлов
 
+// Обратный отсчёт ограничения частоты запросов (после 429 rate_limited).
+let traceCooldownUntil = 0;
+let traceCooldownTimer = null;
+
+function startTracerouteCooldown(seconds) {
+    const secs = Math.max(0, Math.ceil(Number(seconds) || 0));
+    if (!secs) return;
+    traceCooldownUntil = Date.now() + secs * 1000;
+    if (traceCooldownTimer) clearInterval(traceCooldownTimer);
+    const btn = document.getElementById('send-traceroute-btn');
+    if (btn) btn.dataset.originalText = btn.dataset.originalText || btn.textContent || '📡 Запустить';
+    const tick = () => {
+        const left = Math.ceil((traceCooldownUntil - Date.now()) / 1000);
+        const button = document.getElementById('send-traceroute-btn');
+        if (left <= 0) {
+            if (traceCooldownTimer) clearInterval(traceCooldownTimer);
+            traceCooldownTimer = null;
+            traceCooldownUntil = 0;
+            if (button) {
+                button.disabled = false;
+                button.textContent = button.dataset.originalText || '📡 Запустить';
+                button.title = '';
+            }
+            return;
+        }
+        if (button) {
+            button.disabled = true;
+            button.textContent = `⏳ ${left} с`;
+            button.title = `Доступно через ${left} с`;
+        }
+    };
+    if (btn) btn.dataset.originalText = btn.dataset.originalText || btn.textContent || originalText;
+    tick();
+    traceCooldownTimer = setInterval(tick, 1000);
+}
+
 // Функция отправки traceroute
 async function sendTraceroute(destOverride = null) {
     const dest = destOverride || document.getElementById('trace-dest').value;
@@ -32,6 +68,9 @@ async function sendTraceroute(destOverride = null) {
             setTimeout(loadTraceroutes, 3000);
         } else {
             const retryAfter = Number(d.retry_after) || 0;
+            if (d.error === 'rate_limited') {
+                startTracerouteCooldown(retryAfter || 30);
+            }
             const message = d.error === 'rate_limited'
                 ? `Прошивка разрешает traceroute не чаще одного раза в 30 секунд. Подождите ${retryAfter || 30} с.`
                 : (d.error || 'Не удалось отправить traceroute');
@@ -125,6 +164,45 @@ async function clearTraceroutes() {
     }
 }
 
+// Форматирует хоп маршрута: помечает узлы, последний раз услышанные через MQTT,
+// и немаркированный «неизвестный хоп» для broadcast-адреса (!ffffffff).
+function formatTracerouteHop(hopId) {
+    const raw = String(hopId === null || hopId === undefined ? '' : hopId).trim();
+    const lower = raw.toLowerCase();
+    if (['!ffffffff', 'ffffffff', '^all', '4294967295', 'unknown', 'неизвестный хоп'].includes(lower)) {
+        return { html: '<span class="route-hop unknown-hop">Неизвестный хоп</span>', viaMqtt: false };
+    }
+    const details = window.nodeDetails ? window.nodeDetails[raw] : null;
+    const node = (window.allNodes || []).find(n => n.id === raw) || details;
+    const viaMqtt = !!(node && node.viaMqtt);
+    let name = raw;
+    if (typeof getShortDisplayName === 'function') {
+        name = getShortDisplayName(raw) || raw;
+    } else if (details && (details.shortName || details.longName)) {
+        name = details.shortName || details.longName;
+    }
+    const suffix = viaMqtt && !String(name).includes('(MQTT)') ? ' (MQTT)' : '';
+    return {
+        html: `<span class="route-hop${viaMqtt ? ' mqtt-hop' : ''}">${escapeHtml(String(name) + suffix)}</span>`,
+        viaMqtt
+    };
+}
+
+function tracerouteStateBadge(t, hopsTo, hopsFrom) {
+    const state = t.state || (hopsTo === -1 && hopsFrom === -1 ? 'waiting' : 'success');
+    switch (state) {
+        case 'waiting':
+            return { state, html: '<span class="trace-state waiting">⏳ Ожидание ответа</span>' };
+        case 'no_response':
+            return { state, html: '<span class="trace-state no-response">⚠️ Нет ответа</span>' };
+        case 'error':
+            return { state, html: '<span class="trace-state error">❌ Ошибка</span>' };
+        case 'success':
+        default:
+            return { state: 'success', html: '<span class="trace-state success">✅ Ответ получен</span>' };
+    }
+}
+
 // Функция загрузки и отображения traceroute
 async function loadTraceroutes() {
     try {
@@ -134,7 +212,7 @@ async function loadTraceroutes() {
         if (!tbody) return;
         
         if (!traces || traces.length === 0) {
-            tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;padding:40px;">🔍 Нет данных traceroute</td></tr>';
+            tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;padding:40px;">🔍 Нет данных traceroute</td></tr>';
             return;
         }
         
@@ -182,12 +260,12 @@ async function loadTraceroutes() {
             
             let routeToHtml = '—';
             if (routeTo.length > 0) {
-                routeToHtml = `<div class="route-hops"><span class="route-direction">→ ДО</span> ${routeTo.map(h => `<span class="route-hop">${escapeHtml(getShortDisplayName(h) || h)}</span>`).join(' → ')}</div>`;
+                routeToHtml = `<div class="route-hops"><span class="route-direction">→ ДО</span> ${routeTo.map(h => formatTracerouteHop(h).html).join(' → ')}</div>`;
             }
             
             let routeFromHtml = '';
             if (routeFrom.length > 0) {
-                routeFromHtml = `<div class="route-hops" style="margin-top:8px;"><span class="route-direction">← ОТ</span> ${routeFrom.map(h => `<span class="route-hop">${escapeHtml(getShortDisplayName(h) || h)}</span>`).join(' → ')}</div>`;
+                routeFromHtml = `<div class="route-hops" style="margin-top:8px;"><span class="route-direction">← ОТ</span> ${routeFrom.map(h => formatTracerouteHop(h).html).join(' → ')}</div>`;
             }
             
             let snrHtml = '';
@@ -204,7 +282,9 @@ async function loadTraceroutes() {
             let hopsFromDisplay = '';
             
             if (hopsTo === -1) {
-                hopsToDisplay = '<span class="pending-badge">⏳ ожидание</span>';
+                hopsToDisplay = t.state === 'no_response'
+                    ? '<span class="trace-state no-response">⚠️ нет ответа</span>'
+                    : '<span class="pending-badge">⏳ ожидание</span>';
             } else if (hopsTo === 0) {
                 hopsToDisplay = '<span class="direct-badge">📡 прямой</span>';
             } else if (hopsTo === 1) {
@@ -214,7 +294,9 @@ async function loadTraceroutes() {
             }
             
             if (hopsFrom === -1) {
-                hopsFromDisplay = '<span class="pending-badge">⏳ ожидание</span>';
+                hopsFromDisplay = t.state === 'no_response'
+                    ? '<span class="trace-state no-response">⚠️ нет ответа</span>'
+                    : '<span class="pending-badge">⏳ ожидание</span>';
             } else if (hopsFrom === 0) {
                 hopsFromDisplay = '<span class="direct-badge">📡 прямой</span>';
             } else if (hopsFrom === 1) {
@@ -223,6 +305,7 @@ async function loadTraceroutes() {
                 hopsFromDisplay = `<span class="hops-badge multi">📡 ${hopsFrom} хопов</span>`;
             }
             
+            const stateBadge = tracerouteStateBadge(t, hopsTo, hopsFrom);
             return `
                 <tr>
                     <td class="mono muted">${escapeHtml(timeStr)}</td>
@@ -231,6 +314,7 @@ async function loadTraceroutes() {
                     <td class="route-cell">${routeToHtml}${routeFromHtml}${snrHtml}</td>
                     <td class="mono hops-count">${hopsToDisplay}</td>
                     <td class="mono hops-count">${hopsFromDisplay}</td>
+                    <td class="mono hops-count">${stateBadge.html}</td>
                 </tr>
             `;
         }).join('');
@@ -238,7 +322,7 @@ async function loadTraceroutes() {
         console.error('loadTraceroutes error:', e);
         const tbody = document.getElementById('traceroutes-table');
         if (tbody) {
-            tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;padding:40px;color:#f87171;">❌ Ошибка загрузки данных traceroute</td></tr>';
+            tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;padding:40px;color:#f87171;">❌ Ошибка загрузки данных traceroute</td></tr>';
         }
     }
 }
@@ -308,6 +392,9 @@ window.clearTraceroutes = clearTraceroutes;
 window.loadTraceroutes = loadTraceroutes;
 window.updateTraceSelect = updateTraceSelect;
 window.refreshTraceSelect = refreshTraceSelect;
+window.formatTracerouteHop = formatTracerouteHop;
+window.tracerouteStateBadge = tracerouteStateBadge;
+window.startTracerouteCooldown = startTracerouteCooldown;
 
 // Периодическое обновление списка узлов (каждые 30 секунд как fallback)
 setInterval(updateTraceSelect, 30000);

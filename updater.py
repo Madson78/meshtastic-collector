@@ -13,6 +13,7 @@
 """
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -34,6 +35,7 @@ BACKUPS = VENDOR / 'backups'
 STATUS_FILE = BASE / 'update_status.json'
 CONFIG_FILE = BASE / 'updater_config.json'
 PYPI_URL = 'https://pypi.org/pypi/meshtastic/json'
+MAX_WHEEL_SIZE = 32 * 1024 * 1024  # 32 МБ, защита от неожиданно большого скачивания
 
 DEFAULT_CONFIG = {
     'auto_update': False,
@@ -127,9 +129,22 @@ def latest_version(timeout=5):
 
 def wheel_info(version):
     data = _pypi(timeout=15)
+    if data.get('info', {}).get('version') != version:
+        raise RuntimeError(f'манифест PyPI не соответствует версии {version}')
     for item in data.get('urls', []):
-        if item.get('packagetype') == 'bdist_wheel':
-            return item['url'], item['filename']
+        if item.get('packagetype') != 'bdist_wheel':
+            continue
+        filename = item.get('filename', '')
+        # Имя wheel обязано содержать запрашиваемую версию (см. PEP 427).
+        if f'-{version}-' not in filename:
+            continue
+        size = item.get('size') or 0
+        if size > MAX_WHEEL_SIZE:
+            raise RuntimeError(f'wheel слишком большой ({size} байт)')
+        digest = (item.get('digests') or {}).get('sha256')
+        if not digest:
+            raise RuntimeError('в манифесте PyPI нет SHA-256 для wheel')
+        return item['url'], filename, digest
     raise RuntimeError(f'wheel для версии {version} не найден')
 
 
@@ -230,9 +245,22 @@ def update(version=None, force=False, keep=3):
 
     with tempfile.TemporaryDirectory(prefix='meshtastic-update-') as tmp:
         tmp = Path(tmp)
-        url, filename = wheel_info(target)
+        url, filename, expected_sha256 = wheel_info(target)
         wheel = tmp / filename
-        urllib.request.urlretrieve(url, wheel)
+        with urllib.request.urlopen(url, timeout=60) as response, open(wheel, 'wb') as out:
+            downloaded = 0
+            hasher = hashlib.sha256()
+            while True:
+                chunk = response.read(64 * 1024)
+                if not chunk:
+                    break
+                downloaded += len(chunk)
+                if downloaded > MAX_WHEEL_SIZE:
+                    raise RuntimeError('скачанный wheel превышает допустимый размер')
+                hasher.update(chunk)
+                out.write(chunk)
+        if hasher.hexdigest() != expected_sha256:
+            raise RuntimeError('SHA-256 скачанного wheel не совпадает с манифестом PyPI')
         if not zipfile.is_zipfile(wheel):
             raise RuntimeError('скачанный файл не является wheel-архивом')
 

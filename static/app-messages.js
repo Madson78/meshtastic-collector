@@ -231,6 +231,15 @@ function appendMessageToChat(message) {
             from_id: message.from_id, fromName: senderName, text: message.text
         };
     }
+    const detailKey = (message.id !== undefined && message.id !== null)
+        ? String(message.id)
+        : `packet-${message.packet_id || `${Date.now()}-${Math.random()}`}`;
+    if (typeof messageDetailsById !== 'undefined') {
+        messageDetailsById[detailKey] = message;
+    } else if (typeof window !== 'undefined') {
+        window.messageDetailsById = window.messageDetailsById || {};
+        window.messageDetailsById[detailKey] = message;
+    }
     let quoteHtml = getReplyQuoteHtml(message.reply_id);
     let displayText = escapeHtml(message.text);
     if (!quoteHtml && message.text && message.text.startsWith('> [')) {
@@ -256,6 +265,8 @@ function appendMessageToChat(message) {
         });
     }
     
+    const detailsBtn = `<button type="button" class="msg-details-btn" title="Детали сообщения" onclick="event.stopPropagation(); showMessageDetails('${escapeJsString(detailKey)}')">ℹ️</button>`;
+
     msgDiv.innerHTML = `
         ${!isOutgoing ? `<div class="msg-sender">${escapeHtml(senderName)}</div>` : ''}
         ${quoteHtml}
@@ -264,6 +275,7 @@ function appendMessageToChat(message) {
             <span>${formatDateTime(message.ts)}</span>
             ${hopsBadge}
             ${statusHtml}
+            ${detailsBtn}
         </div>
     `;
     

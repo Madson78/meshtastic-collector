@@ -232,7 +232,7 @@
                     <select id="trace-dest" style="background: #1a2030; color: #e2e8f0; border: 1px solid #262d3a; padding: 6px 12px; border-radius: 6px; min-width: 250px;">
                         <option value="">🔍 Выберите узел...</option>
                     </select>
-                    <button class="btn-primary" onclick="sendTraceroute()">📡 Запустить</button>
+                    <button class="btn-primary" id="send-traceroute-btn" onclick="sendTraceroute()">📡 Запустить</button>
                     <button class="btn-danger" onclick="clearTraceroutes()">🗑️ Очистка</button>
                 </div>
             </div>
@@ -246,6 +246,7 @@
                             <th>Маршрут</th>
                             <th>Хопы ДО</th>
                             <th>Хопы ОТ</th>
+                            <th>Состояние</th>
                         </tr>
                     </thead>
                     <tbody id="traceroutes-table"></tbody>
