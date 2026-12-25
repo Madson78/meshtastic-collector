@@ -804,18 +804,14 @@ def _format_traceroute_leg(route) -> tuple:
     if not intermediate:
         return 'прямо', 0
     names = [get_short_node_name(node)[:6] for node in intermediate]
-    return ' → '.join(names), len(intermediate)
+    return '→'.join(names), len(intermediate)
 
 
 def get_traceroute_info_from_row(row: Optional[Dict[str, Any]]) -> str:
-    """Форматирует информацию о traceroute из записи БД.
-
-    Возвращает две строки — маршрут ДО и ОТ с числом хопов в каждой,
-    чтобы сообщение бота было компактным (2-3 строки) и информативным.
-    """
+    """Форматирует traceroute компактно (влезает в 1 сообщение Meshtastic)."""
     if not row:
-        return "❌ Данные traceroute не получены (таймаут 90 сек). Попробуйте отправить команду еще раз."
-    
+        return "❌ Нет traceroute (таймаут 90с)"
+
     try:
         route_data = row['route']
         if isinstance(route_data, str):
@@ -823,7 +819,7 @@ def get_traceroute_info_from_row(row: Optional[Dict[str, Any]]) -> str:
                 route_data = json.loads(route_data)
             except Exception:
                 pass
-        
+
         if isinstance(route_data, dict):
             route_to = route_data.get('to') or []
             route_from = route_data.get('from') or []
@@ -832,20 +828,18 @@ def get_traceroute_info_from_row(row: Optional[Dict[str, Any]]) -> str:
             route_from = list(reversed(route_data))
         else:
             return "📡 Маршрут найден"
-        
+
         to_text, to_hops = _format_traceroute_leg(route_to)
         from_text, from_hops = _format_traceroute_leg(route_from)
-        to_suffix = f" ({to_hops})" if to_text != 'нет данных' else ''
-        from_suffix = f" ({from_hops})" if from_text != 'нет данных' else ''
-        
-        return (
-            f"📡 ДО{to_suffix}: {to_text}\n"
-            f"📡 ОТ{from_suffix}: {from_text}"
-        )
-    
+        if from_text == '?':
+            from_text = 'нет данных'
+        if to_text == '?':
+            to_text = 'нет данных'
+        return f"📡 ДО({to_hops}):{to_text}\n📡 ОТ({from_hops}):{from_text}"
+
     except Exception as e:
         debug_print(f"get_traceroute_info_from_row error: {e}")
-        return "❌ Ошибка форматирования данных traceroute"
+        return "❌ Ошибка traceroute"
 
 
 def send_broadcast_message(text: str) -> bool:
@@ -972,11 +966,29 @@ def get_bot_uptime() -> str:
     return "неизвестно"
 
 
+_recently_processed_ids = {}
+_RECENTLY_PROCESSED_TTL = 300
+
+def _mark_processed(msg_id: int) -> bool:
+    """Возвращает False, если msg_id уже обрабатывался недавно."""
+    now_ts = time.time()
+    stale = [k for k, v in _recently_processed_ids.items() if now_ts - v > _RECENTLY_PROCESSED_TTL]
+    for k in stale:
+        _recently_processed_ids.pop(k, None)
+    if msg_id in _recently_processed_ids:
+        return False
+    _recently_processed_ids[msg_id] = now_ts
+    return True
+
 def process_message(msg: Dict[str, Any]) -> Optional[str]:
     """
     Обрабатывает сообщение из любого чата (broadcast, channel, private)
     """
     try:
+        msg_id = msg.get('id')
+        if msg_id is not None and not _mark_processed(int(msg_id)):
+            debug_print(f"Пропуск уже обработанного сообщения id={msg_id}")
+            return None
         bot_config = load_bot_config()
         if not bot_config.get('enabled', True):
             return None
@@ -1043,20 +1055,21 @@ def process_message(msg: Dict[str, Any]) -> Optional[str]:
                             traceroute_time = format_timestamp(traceroute_row.get('ts', '')) or traceroute_time
                             debug_print(f"Получены данные traceroute для {from_id}")
                         else:
-                            traceroute_info = "❌ Данные traceroute не получены (таймаут 90 сек). Попробуйте отправить команду еще раз."
+                            traceroute_info = "❌ Нет traceroute (таймаут 90с)"
                             debug_print(f"Таймаут ожидания traceroute для {from_id}")
                     else:
                         wait_s = retry_after or 30
-                        traceroute_info = (
-                            f"⏳ Traceroute отложен: прошивка разрешает не чаще одного раза "
-                            f"в 30 секунд. Повторите через {wait_s} с."
-                        )
+                        traceroute_info = f"⏳ Traceroute отложен: лимит 30с, повторите через {wait_s}с."
                         debug_print(f"Traceroute к {from_id} не отправлен, ждать {wait_s} с")
                     
                     response = rule_data.get('response_template', '🏓 Pong!').format(
                         route_info=traceroute_info,
                         time=traceroute_time,
                     )
+                    # ping должен укладываться в 1 сообщение Meshtastic (200 байт UTF-8)
+                    # чтобы не приходили обрывки/несколько пакетов.
+                    if rule_key == 'ping':
+                        response = truncate_message_utf8(response, 200)
                 
                 elif rule_key == 'status':
                     uptime = get_bot_uptime()
@@ -1168,14 +1181,15 @@ def bot_worker():
                     if not _bot_running:
                         break
                     msg = dict(row)
-                    if (msg.get('channel') or 0) == 0:
-                        process_message(msg)
                     if msg['id'] > max_id:
                         max_id = msg['id']
-                
-                if max_id > last_id:
+                    # Сохраняем офсет ДО обработки, чтобы не дублировать ответ
+                    # при рестарте/параллельном запуске.
                     save_bot_offset('broadcast', '', max_id)
                     state["broadcast_last_id"] = max_id
+                    if (msg.get('channel') or 0) == 0:
+                        process_message(msg)
+                if max_id > last_id:
                     debug_print(f"Broadcast состояние обновлено: last_id={max_id}")
             
             if bot_config.get('enabled_in_channels', True):
@@ -1204,15 +1218,14 @@ def bot_worker():
                         if not _bot_running:
                             break
                         msg = dict(row)
-                        process_message(msg)
                         if msg['id'] > max_id:
                             max_id = msg['id']
-                    
-                    if max_id > last_id:
                         if "channels" not in state:
                             state["channels"] = {}
                         save_bot_offset('channels', str(channel_num), max_id)
                         state["channels"][str(channel_num)] = max_id
+                        process_message(msg)
+                    if max_id > last_id:
                         debug_print(f"Канал #{channel_num} состояние обновлено: last_id={max_id}")
             
             if bot_config.get('enabled_in_private', False):
@@ -1250,15 +1263,14 @@ def bot_worker():
                         if not _bot_running:
                             break
                         msg = dict(row)
-                        process_message(msg)
                         if msg['id'] > max_id:
                             max_id = msg['id']
-                    
-                    if max_id > last_id:
                         if "private" not in state:
                             state["private"] = {}
                         save_bot_offset('private', from_id, max_id)
                         state["private"][from_id] = max_id
+                        process_message(msg)
+                    if max_id > last_id:
                         debug_print(f"Личный чат с {from_id} состояние обновлено: last_id={max_id}")
             
             conn.close()
@@ -1286,14 +1298,18 @@ def bot_worker():
 def start_bot() -> Optional[threading.Thread]:
     """Запускает бота в фоновом потоке"""
     global _bot_thread, _bot_running
-    
+
+    if _bot_running and _bot_thread is not None and _bot_thread.is_alive():
+        debug_print("🤖 Бот уже запущен, повторный запуск пропущен")
+        return _bot_thread
+
     _bot_running = True
-    
+
     debug_print("🔄 Выполняем начальную синхронизацию состояния бота...")
     full_sync_bot_state()
-    
+
     cleanup_bot_state()
-    
+
     _bot_thread = threading.Thread(target=bot_worker, daemon=True, name="bot_worker")
     _bot_thread.start()
     debug_print("🤖 Бот запущен в фоновом потоке")
